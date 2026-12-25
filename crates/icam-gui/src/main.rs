@@ -15,6 +15,7 @@ fn main() {
         .or_else(|| env::var("ICAM_WIFI_ADDR").ok());
 
     application().run(move |cx: &mut App| {
+        ui::bind_keys(cx);
         let bounds = Bounds::centered(None, size(px(1040.0), px(780.0)), cx);
         let initial_wifi = initial_wifi_addr.clone();
 

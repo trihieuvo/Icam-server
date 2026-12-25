@@ -1,5 +1,7 @@
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
 use icam_core::{
@@ -7,8 +9,8 @@ use icam_core::{
     SessionController, SessionSnapshot, SessionState, StreamSession, VideoSink, discover_all,
 };
 use icam_linux::{
-    EnvironmentReport, PipeWireMicConfig, PipeWireMicSink, PreviewConfig, PreviewFrame,
-    PreviewFrameSlot, V4l2Config, V4l2FfmpegSink, probe_environment,
+    AudioGainControl, EnvironmentReport, LazyPipeWireMicSink, PipeWireMicConfig, PreviewConfig,
+    PreviewFrame, PreviewFrameSlot, V4l2Config, V4l2FfmpegSink, probe_environment,
 };
 use icam_protocol::{
     AudioMode, CameraLens, ControlMessage, DEFAULT_PORT, StreamOrientation, VideoPreset,
@@ -56,6 +58,7 @@ pub struct GuiState {
     pub selected_preset: VideoPreset,
     pub audio_enabled: bool,
     pub audio_mode: AudioMode,
+    pub audio_gain_percent: u16,
     pub orientation: StreamOrientation,
     pub mirror_front: bool,
     pub focus_exposure_locked: bool,
@@ -67,9 +70,12 @@ pub struct GuiState {
     pub discovered: Vec<DiscoveredDevice>,
     pub snapshot: SessionSnapshot,
     preview_slot: PreviewFrameSlot,
+    audio_gain_control: AudioGainControl,
+    audio_active_flag: Arc<AtomicBool>,
     config_path: Option<PathBuf>,
     controller: Option<SessionController>,
     worker: Option<JoinHandle<()>>,
+    ffplay_child: Option<Child>,
 }
 
 impl GuiState {
@@ -99,6 +105,10 @@ impl GuiState {
             .filter(|value| !value.trim().is_empty())
             .unwrap_or(saved.wifi_addr);
 
+        let audio_gain_percent = saved.audio_gain_percent.clamp(50, 400);
+        let audio_gain_control = AudioGainControl::from_percent(audio_gain_percent);
+        let audio_active_flag = Arc::new(AtomicBool::new(saved.audio_enabled));
+
         Self {
             mode: saved.mode,
             wifi_addr,
@@ -107,6 +117,7 @@ impl GuiState {
             selected_preset: saved.selected_preset,
             audio_enabled: saved.audio_enabled,
             audio_mode: saved.audio_mode,
+            audio_gain_percent,
             orientation: saved.orientation,
             mirror_front: saved.mirror_front,
             focus_exposure_locked: saved.focus_exposure_locked,
@@ -118,9 +129,12 @@ impl GuiState {
             discovered: Vec::new(),
             snapshot: SessionSnapshot::default(),
             preview_slot: PreviewFrameSlot::new(),
+            audio_gain_control,
+            audio_active_flag,
             config_path,
             controller: None,
             worker: None,
+            ffplay_child: None,
         }
     }
 
@@ -133,6 +147,7 @@ impl GuiState {
             selected_preset: self.selected_preset,
             audio_enabled: self.audio_enabled,
             audio_mode: self.audio_mode,
+            audio_gain_percent: self.audio_gain_percent,
             orientation: self.orientation,
             mirror_front: self.mirror_front,
             focus_exposure_locked: self.focus_exposure_locked,
@@ -293,9 +308,15 @@ impl GuiState {
         };
 
         let mut audio_note: Option<String> = None;
-        let use_audio = self.audio_enabled && self.env_report.audio_ready();
-        let audio_sink: Box<dyn AudioSink> = if use_audio {
-            match PipeWireMicSink::spawn(&PipeWireMicConfig::default()) {
+        self.audio_active_flag
+            .store(self.audio_enabled, Ordering::Relaxed);
+        self.audio_gain_control.set_percent(self.audio_gain_percent);
+        let audio_sink: Box<dyn AudioSink> = if self.env_report.audio_ready() {
+            match LazyPipeWireMicSink::new(
+                PipeWireMicConfig::default(),
+                self.audio_gain_control.clone(),
+                Arc::clone(&self.audio_active_flag),
+            ) {
                 Ok(sink) => Box::new(sink),
                 Err(err) => {
                     audio_note = Some(format!(
@@ -326,6 +347,7 @@ impl GuiState {
     }
 
     pub fn disconnect(&mut self) {
+        self.close_external_ffplay();
         if let Some(controller) = self.controller.take() {
             controller.stop();
         }
@@ -362,8 +384,47 @@ impl GuiState {
         Some(frame)
     }
 
+    pub fn is_ffplay_running(&mut self) -> bool {
+        let Some(child) = self.ffplay_child.as_mut() else {
+            return false;
+        };
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                self.ffplay_child = None;
+                false
+            }
+            Ok(None) => true,
+            Err(_) => {
+                self.ffplay_child = None;
+                false
+            }
+        }
+    }
+
+    pub fn close_external_ffplay(&mut self) -> bool {
+        let Some(mut child) = self.ffplay_child.take() else {
+            return false;
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        true
+    }
+
+    pub fn toggle_external_ffplay(&mut self) {
+        if self.is_ffplay_running() {
+            self.close_external_ffplay();
+            self.note = format!(
+                "Đã đóng ffplay (trả lại {} cho trình duyệt/OBS).",
+                self.video_device
+            );
+        } else {
+            self.open_external_ffplay();
+        }
+    }
+
     pub fn open_external_ffplay(&mut self) {
-        let device = self.video_device.trim();
+        self.close_external_ffplay();
+        let device = self.video_device.trim().to_string();
         if device.is_empty() {
             self.note = "Chưa chọn thiết bị /dev/video* để mở ffplay.".to_string();
             return;
@@ -384,15 +445,18 @@ impl GuiState {
                 "low_delay",
                 "-window_title",
                 "Icam",
-                device,
+                &device,
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
         {
-            Ok(_child) => {
-                self.note = format!("Đã mở ffplay cho {device}.");
+            Ok(child) => {
+                self.ffplay_child = Some(child);
+                self.note = format!(
+                    "Đã mở ffplay cho {device} (đóng ffplay trước khi bật camera trên trình duyệt/OBS)."
+                );
             }
             Err(err) => {
                 self.note = format!("Không mở được ffplay: {err}");
@@ -435,11 +499,24 @@ impl GuiState {
 
     pub fn toggle_audio(&mut self) {
         self.audio_enabled = !self.audio_enabled;
+        self.audio_active_flag
+            .store(self.audio_enabled, Ordering::Relaxed);
         self.persist_config();
         let label = if self.audio_enabled { "bật" } else { "tắt" };
         self.send_or_note(
             ControlMessage::set_audio(self.audio_enabled, self.audio_mode),
             format!("Micro {}: {label}", self.audio_mode.label()),
+        );
+    }
+
+    pub fn set_audio_gain_percent(&mut self, percent: u16) {
+        let clamped = percent.clamp(50, 400);
+        self.audio_gain_percent = clamped;
+        self.audio_gain_control.set_percent(clamped);
+        self.persist_config();
+        self.note = format!(
+            "Khuếch đại Micro: {:.1}x ({clamped}%)",
+            f32::from(clamped) / 100.0
         );
     }
 
@@ -505,6 +582,7 @@ impl GuiState {
 
 impl Drop for GuiState {
     fn drop(&mut self) {
+        self.close_external_ffplay();
         if let Some(controller) = self.controller.take() {
             controller.stop();
         }
@@ -609,6 +687,7 @@ mod tests {
         state.set_lens(CameraLens::UltraWide);
         state.set_preset(VideoPreset::P1080_60);
         state.set_audio_mode(AudioMode::VoiceChat);
+        state.set_audio_gain_percent(200);
         state.toggle_audio();
         state.set_orientation(StreamOrientation::Portrait);
         state.toggle_mirror_front();
@@ -622,6 +701,7 @@ mod tests {
         assert_eq!(state.selected_lens, CameraLens::UltraWide);
         assert_eq!(state.selected_preset, VideoPreset::P1080_60);
         assert_eq!(state.audio_mode, AudioMode::VoiceChat);
+        assert_eq!(state.audio_gain_percent, 200);
         assert!(!state.audio_enabled);
         assert_eq!(state.orientation, StreamOrientation::Portrait);
         assert!(state.mirror_front);
@@ -690,5 +770,12 @@ mod tests {
         assert!(state.note.contains("bật"));
 
         let _ = fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[test]
+    fn ffplay_lifecycle_defaults_to_stopped() {
+        let mut state = GuiState::with_config_path(None, None);
+        assert!(!state.is_ffplay_running());
+        assert!(!state.close_external_ffplay());
     }
 }
