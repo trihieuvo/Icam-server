@@ -406,7 +406,16 @@ pub fn parse_result_code_xml(xml: &str) -> Result<u32, TransportError> {
 /// Phân tích danh sách thiết bị từ phản hồi XML plist `ListDevices` của `usbmuxd`.
 pub fn parse_list_devices_xml(xml: &str) -> Result<Vec<UsbmuxDevice>, TransportError> {
     let mut devices = Vec::new();
-    let mut cursor = xml;
+    let mut cursor = if let Some(list_pos) = xml.find("<key>DeviceList</key>") {
+        let after_key = &xml[list_pos + "<key>DeviceList</key>".len()..];
+        if let Some((array_body, _)) = extract_tag_value(after_key, "array") {
+            array_body
+        } else {
+            return Ok(devices);
+        }
+    } else {
+        xml
+    };
 
     while let Some(dict_start) = cursor.find("<dict>") {
         let slice = &cursor[dict_start + "<dict>".len()..];
