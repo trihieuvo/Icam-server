@@ -18,3 +18,5 @@ gpui_platform.workspace = true
 icam-core.workspace = true
 icam-linux.workspace = true
 icam-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true

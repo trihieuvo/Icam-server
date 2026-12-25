@@ -1,7 +1,9 @@
 use std::time::Duration;
 
-use gpui::{Context, FontWeight, SharedString, Window, div, prelude::*, px, rgb};
-use icam_protocol::{CameraLens, VideoPreset};
+use gpui::{
+    Context, FocusHandle, FontWeight, KeyDownEvent, SharedString, Window, div, prelude::*, px, rgb,
+};
+use icam_protocol::{AudioMode, CameraLens, StreamOrientation, VideoPreset};
 
 use crate::state::{ConnectionMode, GuiState, audio_bar_fraction, format_bytes};
 
@@ -19,6 +21,7 @@ const STATUS_DANGER: u32 = 0xef4444;
 /// Cửa sổ chính của `icam-gui` dựng trên `gpui 0.3.0`.
 pub struct IcamGuiApp {
     state: GuiState,
+    wifi_focus: FocusHandle,
 }
 
 impl IcamGuiApp {
@@ -41,6 +44,64 @@ impl IcamGuiApp {
 
         Self {
             state: GuiState::new(initial_wifi_addr),
+            wifi_focus: cx.focus_handle(),
+        }
+    }
+
+    fn on_wifi_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keystroke = &event.keystroke;
+        let key = keystroke.key.as_str();
+        let mods = &keystroke.modifiers;
+
+        if mods.control || mods.platform {
+            match key {
+                "v" | "V" => {
+                    let pasted = cx
+                        .read_from_clipboard()
+                        .and_then(|item| item.text())
+                        .is_some_and(|text| self.state.append_wifi_text(&text));
+                    if pasted {
+                        cx.notify();
+                    }
+                }
+                "u" | "U" => {
+                    self.state.clear_wifi_addr();
+                    cx.notify();
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if mods.alt {
+            return;
+        }
+
+        match key {
+            "backspace" | "delete" => {
+                if self.state.backspace_wifi_addr() {
+                    cx.notify();
+                }
+            }
+            "enter" => {
+                self.state.set_mode(ConnectionMode::Wifi);
+                self.state.connect();
+                cx.notify();
+            }
+            _ => {
+                if let Some(ch) = keystroke.key_char.as_deref() {
+                    if self.state.append_wifi_text(ch) {
+                        cx.notify();
+                    }
+                } else if key.len() == 1 && self.state.append_wifi_text(key) {
+                    cx.notify();
+                }
+            }
         }
     }
 
@@ -93,12 +154,21 @@ impl IcamGuiApp {
     }
 }
 
+const fn toggle_colors(selected: bool) -> (u32, u32) {
+    if selected {
+        (ACCENT_GREEN_DIM, ACCENT_GREEN)
+    } else {
+        (BG_CONTROL, BORDER_SUBTLE)
+    }
+}
+
 impl Render for IcamGuiApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active = self.state.is_active();
         let video_ready = self.state.env_report.video_ready();
         let audio_ready = self.state.env_report.audio_ready();
         let usb_ready = self.state.env_report.usb_ready();
+        let wifi_focused = self.wifi_focus.is_focused(window);
 
         let connect_label = if active {
             "Ngắt kết nối"
@@ -119,6 +189,38 @@ impl Render for IcamGuiApp {
             snap.endpoint.clone()
         };
 
+        let remote_info = if snap.remote_hello.is_some() || snap.remote_status.is_some() {
+            let device_name = snap
+                .remote_hello
+                .as_ref()
+                .map(|h| h.device_name.clone())
+                .unwrap_or_else(|| "iPhone".to_string());
+            let app_version = snap
+                .remote_hello
+                .as_ref()
+                .map(|h| format!("v{}", h.app_version))
+                .unwrap_or_else(|| "-".to_string());
+            let battery = snap
+                .remote_status
+                .as_ref()
+                .and_then(|s| s.battery_percent)
+                .map(|pct| format!("{pct}%"))
+                .unwrap_or_else(|| "N/A".to_string());
+            let thermal = snap
+                .remote_status
+                .as_ref()
+                .and_then(|s| s.thermal_state.clone())
+                .unwrap_or_else(|| "N/A".to_string());
+            let dropped = snap
+                .remote_status
+                .as_ref()
+                .map(|s| s.dropped_frames.to_string())
+                .unwrap_or_else(|| "0".to_string());
+            Some((device_name, app_version, battery, thermal, dropped))
+        } else {
+            None
+        };
+
         let fps_text = format!("{:.1}", snap.stats.fps);
         let bitrate_text = format!("{:.0} kbps", snap.stats.bitrate_kbps);
         let packets_text = format!(
@@ -135,9 +237,32 @@ impl Render for IcamGuiApp {
         let selected_lens = self.state.selected_lens;
         let selected_preset = self.state.selected_preset;
         let audio_enabled = self.state.audio_enabled;
+        let audio_mode = self.state.audio_mode;
+        let orientation = self.state.orientation;
+        let mirror_front = self.state.mirror_front;
+        let focus_exposure_locked = self.state.focus_exposure_locked;
         let dim_screen = self.state.dim_screen;
         let note_text = self.state.note.clone();
         let video_dev_text = self.state.video_device.clone();
+        let video_devices = self.state.env_report.video_devices.clone();
+
+        let wifi_display = if wifi_focused {
+            format!("{}|", self.state.wifi_addr)
+        } else if self.state.wifi_addr.is_empty() {
+            "192.168.1.50:54321".to_string()
+        } else {
+            self.state.wifi_addr.clone()
+        };
+        let wifi_text_color = if self.state.wifi_addr.is_empty() && !wifi_focused {
+            TEXT_MUTED
+        } else {
+            TEXT_PRIMARY
+        };
+        let wifi_border_color = if wifi_focused {
+            ACCENT_GREEN
+        } else {
+            BORDER_SUBTLE
+        };
 
         let discovered_rows: Vec<(usize, String)> = self
             .state
@@ -158,11 +283,18 @@ impl Render for IcamGuiApp {
             })
             .collect();
 
+        let (usb_bg, usb_border) = toggle_colors(mode == ConnectionMode::Usb);
+        let (wifi_bg, wifi_border) = toggle_colors(mode == ConnectionMode::Wifi);
+        let (audio_bg, audio_border) = toggle_colors(audio_enabled);
+        let (aeaf_bg, aeaf_border) = toggle_colors(focus_exposure_locked);
+        let (mirror_bg, mirror_border) = toggle_colors(mirror_front);
+        let (dim_bg, dim_border) = toggle_colors(dim_screen);
+
         div()
             .size_full()
             .flex()
             .flex_col()
-            .gap_4()
+            .gap_3()
             .p_5()
             .bg(rgb(BG_CANVAS))
             .text_color(rgb(TEXT_PRIMARY))
@@ -251,16 +383,8 @@ impl Render for IcamGuiApp {
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .cursor_pointer()
-                                            .bg(rgb(if mode == ConnectionMode::Usb {
-                                                ACCENT_GREEN_DIM
-                                            } else {
-                                                BG_CONTROL
-                                            }))
-                                            .border_color(rgb(if mode == ConnectionMode::Usb {
-                                                ACCENT_GREEN
-                                            } else {
-                                                BORDER_SUBTLE
-                                            }))
+                                            .bg(rgb(usb_bg))
+                                            .border_color(rgb(usb_border))
                                             .on_click(cx.listener(|this, _event, _window, cx| {
                                                 this.state.set_mode(ConnectionMode::Usb);
                                                 cx.notify();
@@ -277,16 +401,8 @@ impl Render for IcamGuiApp {
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .cursor_pointer()
-                                            .bg(rgb(if mode == ConnectionMode::Wifi {
-                                                ACCENT_GREEN_DIM
-                                            } else {
-                                                BG_CONTROL
-                                            }))
-                                            .border_color(rgb(if mode == ConnectionMode::Wifi {
-                                                ACCENT_GREEN
-                                            } else {
-                                                BORDER_SUBTLE
-                                            }))
+                                            .bg(rgb(wifi_bg))
+                                            .border_color(rgb(wifi_border))
                                             .on_click(cx.listener(|this, _event, _window, cx| {
                                                 this.state.set_mode(ConnectionMode::Wifi);
                                                 cx.notify();
@@ -339,11 +455,47 @@ impl Render for IcamGuiApp {
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .child(div().text_color(rgb(TEXT_MUTED)).child("Địa chỉ Wi-Fi:"))
+                            .child(
+                                div()
+                                    .id("wifi-addr-input")
+                                    .track_focus(&self.wifi_focus)
+                                    .min_w(px(230.0))
+                                    .px_3()
+                                    .py_1()
+                                    .bg(rgb(BG_CONTROL))
+                                    .border_1()
+                                    .border_color(rgb(wifi_border_color))
+                                    .rounded_md()
+                                    .text_color(rgb(wifi_text_color))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _ev, window, cx| {
+                                        window.focus(&this.wifi_focus, cx);
+                                        cx.notify();
+                                    }))
+                                    .on_key_down(cx.listener(Self::on_wifi_key_down))
+                                    .child(wifi_display),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child("Ctrl+V dán | Ctrl+U xóa | Enter kết nối"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
                             .items_center()
                             .gap_2()
                             .text_xs()
                             .text_color(rgb(TEXT_MUTED))
-                            .child("Đích kết nối:")
+                            .child("Đích hiện tại:")
                             .child(
                                 div()
                                     .text_color(rgb(TEXT_PRIMARY))
@@ -351,6 +503,40 @@ impl Render for IcamGuiApp {
                                     .child(endpoint_label),
                             ),
                     )
+                    .children((!video_devices.is_empty()).then(|| {
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child("Thiết bị video:"),
+                            )
+                            .children(video_devices.into_iter().map(|dev| {
+                                let (bg, border) = toggle_colors(dev == video_dev_text);
+                                let dev_click = dev.clone();
+                                div()
+                                    .id(SharedString::from(format!("video-dev-{dev}")))
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .bg(rgb(bg))
+                                    .border_color(rgb(border))
+                                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                                        this.state.set_video_device(dev_click.clone());
+                                        cx.notify();
+                                    }))
+                                    .child(dev)
+                            }))
+                    }))
                     .children(discovered_rows.into_iter().map(|(idx, text)| {
                         div()
                             .id(SharedString::from(format!("discovered-{idx}")))
@@ -368,6 +554,44 @@ impl Render for IcamGuiApp {
                             }))
                             .child(text)
                     })),
+            )
+            .children(
+                remote_info.map(|(device_name, app_version, battery, thermal, dropped)| {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_4()
+                        .px_4()
+                        .py_3()
+                        .bg(rgb(BG_SURFACE))
+                        .border_1()
+                        .border_color(rgb(ACCENT_GREEN))
+                        .rounded_lg()
+                        .text_xs()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(TEXT_PRIMARY))
+                                .child(format!("iPhone: {device_name} ({app_version})")),
+                        )
+                        .child(
+                            div()
+                                .text_color(rgb(TEXT_MUTED))
+                                .child(format!("Pin: {battery}")),
+                        )
+                        .child(
+                            div()
+                                .text_color(rgb(TEXT_MUTED))
+                                .child(format!("Nhiệt độ: {thermal}")),
+                        )
+                        .child(
+                            div()
+                                .text_color(rgb(TEXT_MUTED))
+                                .child(format!("Drop (iOS): {dropped}")),
+                        )
+                }),
             )
             .child(
                 div()
@@ -451,7 +675,7 @@ impl Render for IcamGuiApp {
                                     .child("Ống kính:"),
                             )
                             .children(CameraLens::ALL.into_iter().map(|lens| {
-                                let selected = lens == selected_lens;
+                                let (bg, border) = toggle_colors(lens == selected_lens);
                                 div()
                                     .id(SharedString::from(format!("lens-{}", lens.label())))
                                     .px_3()
@@ -461,21 +685,38 @@ impl Render for IcamGuiApp {
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .cursor_pointer()
-                                    .bg(rgb(if selected {
-                                        ACCENT_GREEN_DIM
-                                    } else {
-                                        BG_CONTROL
-                                    }))
-                                    .border_color(rgb(if selected {
-                                        ACCENT_GREEN
-                                    } else {
-                                        BORDER_SUBTLE
-                                    }))
+                                    .bg(rgb(bg))
+                                    .border_color(rgb(border))
                                     .on_click(cx.listener(move |this, _event, _window, cx| {
                                         this.state.set_lens(lens);
                                         cx.notify();
                                     }))
                                     .child(lens.label())
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child("Chất lượng:"),
+                            )
+                            .children(VideoPreset::ALL.into_iter().map(|preset| {
+                                let (bg, border) = toggle_colors(preset == selected_preset);
+                                div()
+                                    .id(SharedString::from(format!("preset-{}", preset.label())))
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .bg(rgb(bg))
+                                    .border_color(rgb(border))
+                                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                                        this.state.set_preset(preset);
+                                        cx.notify();
+                                    }))
+                                    .child(preset.label())
                             })),
                     )
                     .child(
@@ -489,12 +730,12 @@ impl Render for IcamGuiApp {
                                 div()
                                     .text_xs()
                                     .text_color(rgb(TEXT_MUTED))
-                                    .child("Chất lượng:"),
+                                    .child("Hướng xoay:"),
                             )
-                            .children(VideoPreset::ALL.into_iter().map(|preset| {
-                                let selected = preset == selected_preset;
+                            .children(StreamOrientation::ALL.into_iter().map(|item| {
+                                let (bg, border) = toggle_colors(item == orientation);
                                 div()
-                                    .id(SharedString::from(format!("preset-{}", preset.label())))
+                                    .id(SharedString::from(format!("orient-{}", item.label())))
                                     .px_3()
                                     .py_1()
                                     .rounded_md()
@@ -502,21 +743,38 @@ impl Render for IcamGuiApp {
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .cursor_pointer()
-                                    .bg(rgb(if selected {
-                                        ACCENT_GREEN_DIM
-                                    } else {
-                                        BG_CONTROL
-                                    }))
-                                    .border_color(rgb(if selected {
-                                        ACCENT_GREEN
-                                    } else {
-                                        BORDER_SUBTLE
-                                    }))
+                                    .bg(rgb(bg))
+                                    .border_color(rgb(border))
                                     .on_click(cx.listener(move |this, _event, _window, cx| {
-                                        this.state.set_preset(preset);
+                                        this.state.set_orientation(item);
                                         cx.notify();
                                     }))
-                                    .child(preset.label())
+                                    .child(item.label())
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child("Chế độ Micro:"),
+                            )
+                            .children(AudioMode::ALL.into_iter().map(|item| {
+                                let (bg, border) = toggle_colors(item == audio_mode);
+                                div()
+                                    .id(SharedString::from(format!("audio-mode-{}", item.label())))
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .bg(rgb(bg))
+                                    .border_color(rgb(border))
+                                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                                        this.state.set_audio_mode(item);
+                                        cx.notify();
+                                    }))
+                                    .child(item.label())
                             })),
                     )
                     .child(
@@ -535,24 +793,60 @@ impl Render for IcamGuiApp {
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .cursor_pointer()
-                                    .bg(rgb(if audio_enabled {
-                                        ACCENT_GREEN_DIM
-                                    } else {
-                                        BG_CONTROL
-                                    }))
-                                    .border_color(rgb(if audio_enabled {
-                                        ACCENT_GREEN
-                                    } else {
-                                        BORDER_SUBTLE
-                                    }))
+                                    .bg(rgb(audio_bg))
+                                    .border_color(rgb(audio_border))
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.state.toggle_audio();
                                         cx.notify();
                                     }))
                                     .child(if audio_enabled {
-                                        "Micro RAW 48kHz: Bật"
+                                        "Micro: Bật"
                                     } else {
-                                        "Micro RAW 48kHz: Tắt"
+                                        "Micro: Tắt"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-aeaf")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .border_1()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .bg(rgb(aeaf_bg))
+                                    .border_color(rgb(aeaf_border))
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.state.toggle_focus_exposure_locked();
+                                        cx.notify();
+                                    }))
+                                    .child(if focus_exposure_locked {
+                                        "Khoá AE/AF: Bật"
+                                    } else {
+                                        "Khoá AE/AF: Tắt"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-mirror")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .border_1()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .bg(rgb(mirror_bg))
+                                    .border_color(rgb(mirror_border))
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.state.toggle_mirror_front();
+                                        cx.notify();
+                                    }))
+                                    .child(if mirror_front {
+                                        "Lật gương trước: Bật"
+                                    } else {
+                                        "Lật gương trước: Tắt"
                                     }),
                             )
                             .child(
@@ -565,16 +859,8 @@ impl Render for IcamGuiApp {
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .cursor_pointer()
-                                    .bg(rgb(if dim_screen {
-                                        ACCENT_GREEN_DIM
-                                    } else {
-                                        BG_CONTROL
-                                    }))
-                                    .border_color(rgb(if dim_screen {
-                                        ACCENT_GREEN
-                                    } else {
-                                        BORDER_SUBTLE
-                                    }))
+                                    .bg(rgb(dim_bg))
+                                    .border_color(rgb(dim_border))
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.state.toggle_dim_screen();
                                         cx.notify();

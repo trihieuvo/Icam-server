@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{self, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 
 use icam_core::VideoSink;
@@ -47,6 +47,10 @@ pub fn build_ffmpeg_args(config: &V4l2Config) -> Vec<String> {
         "nobuffer".to_string(),
         "-flags".to_string(),
         "low_delay".to_string(),
+        "-probesize".to_string(),
+        "32".to_string(),
+        "-analyzeduration".to_string(),
+        "0".to_string(),
         "-f".to_string(),
         config.input_codec.ffmpeg_demuxer().to_string(),
         "-i".to_string(),
@@ -61,9 +65,10 @@ pub fn build_ffmpeg_args(config: &V4l2Config) -> Vec<String> {
 
 /// Sink ghi thẳng luồng H.264/HEVC Annex-B vào stdin của `ffmpeg` -> `/dev/videoX`.
 pub struct V4l2FfmpegSink {
+    config: V4l2Config,
     child: Child,
     stdin: Option<ChildStdin>,
-    device: String,
+    waiting_for_keyframe: bool,
 }
 
 impl V4l2FfmpegSink {
@@ -71,42 +76,100 @@ impl V4l2FfmpegSink {
         if config.device.trim().is_empty() {
             return Err("chưa chọn thiết bị /dev/video*".to_string());
         }
-        let args = build_ffmpeg_args(config);
-        let mut child = Command::new("ffmpeg")
-            .args(&args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|err| format!("không khởi chạy được ffmpeg: {err}"))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "không mở được stdin của ffmpeg".to_string())?;
+        let (child, stdin) = spawn_ffmpeg(config)?;
 
         Ok(Self {
+            config: config.clone(),
             child,
             stdin: Some(stdin),
-            device: config.device.clone(),
+            waiting_for_keyframe: false,
         })
     }
 
     pub fn device(&self) -> &str {
-        &self.device
+        &self.config.device
+    }
+
+    pub fn is_waiting_for_keyframe(&self) -> bool {
+        self.waiting_for_keyframe
+    }
+
+    fn respawn(&mut self) -> Result<(), String> {
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = stdin.flush();
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+
+        let (child, stdin) = spawn_ffmpeg(&self.config)?;
+        self.child = child;
+        self.stdin = Some(stdin);
+        self.waiting_for_keyframe = true;
+        Ok(())
     }
 }
 
+fn spawn_ffmpeg(config: &V4l2Config) -> Result<(Child, ChildStdin), String> {
+    let args = build_ffmpeg_args(config);
+    let mut child = Command::new("ffmpeg")
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|err| format!("không khởi chạy được ffmpeg: {err}"))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "không mở được stdin của ffmpeg".to_string())?;
+    Ok((child, stdin))
+}
+
 impl VideoSink for V4l2FfmpegSink {
-    fn write_packet(&mut self, _header: &PacketHeader, payload: &[u8]) -> Result<(), String> {
+    fn write_packet(&mut self, header: &PacketHeader, payload: &[u8]) -> Result<(), String> {
         if payload.is_empty() {
             return Ok(());
         }
-        let Some(stdin) = self.stdin.as_mut() else {
-            return Err("stdin của ffmpeg đã đóng".to_string());
+
+        let exited = matches!(self.child.try_wait(), Ok(Some(_)));
+        if exited || self.stdin.is_none() {
+            self.respawn()?;
+        }
+
+        if self.waiting_for_keyframe {
+            if !header.is_keyframe() {
+                return Ok(());
+            }
+            self.waiting_for_keyframe = false;
+        }
+
+        let write_result = match self.stdin.as_mut() {
+            Some(stdin) => stdin.write_all(payload),
+            None => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "stdin của ffmpeg đã đóng",
+            )),
         };
-        stdin
-            .write_all(payload)
-            .map_err(|err| format!("lỗi ghi dữ liệu video vào ffmpeg: {err}"))
+
+        if let Err(err) = write_result {
+            if err.kind() == io::ErrorKind::BrokenPipe {
+                self.respawn()?;
+                if header.is_keyframe() {
+                    self.waiting_for_keyframe = false;
+                    if let Some(stdin) = self.stdin.as_mut() {
+                        stdin.write_all(payload).map_err(|retry_err| {
+                            format!(
+                                "lỗi ghi dữ liệu video vào ffmpeg sau khi hồi phục: {retry_err}"
+                            )
+                        })?;
+                    }
+                }
+                return Ok(());
+            }
+            return Err(format!("lỗi ghi dữ liệu video vào ffmpeg: {err}"));
+        }
+
+        Ok(())
     }
 }
 
@@ -138,6 +201,10 @@ mod tests {
                 "nobuffer",
                 "-flags",
                 "low_delay",
+                "-probesize",
+                "32",
+                "-analyzeduration",
+                "0",
                 "-f",
                 "h264",
                 "-i",
@@ -158,7 +225,10 @@ mod tests {
             input_codec: VideoInputCodec::Hevc,
         };
         let args = build_ffmpeg_args(&cfg);
-        assert!(args.windows(2).any(|w| w == ["-f", "hevc"]));
+        assert!(
+            args.windows(6)
+                .any(|w| w == ["-probesize", "32", "-analyzeduration", "0", "-f", "hevc"])
+        );
         assert_eq!(args.last().map(String::as_str), Some("/dev/video5"));
     }
 

@@ -70,6 +70,17 @@ pub enum AudioMode {
     VoiceChat,
 }
 
+impl AudioMode {
+    pub const ALL: [Self; 2] = [Self::Raw, Self::VoiceChat];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Raw => "RAW 48kHz",
+            Self::VoiceChat => "Voice Chat",
+        }
+    }
+}
+
 /// Hướng khung hình video (khớp `StreamOrientation` trên iOS).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -77,6 +88,18 @@ pub enum StreamOrientation {
     LandscapeRight,
     LandscapeLeft,
     Portrait,
+}
+
+impl StreamOrientation {
+    pub const ALL: [Self; 3] = [Self::LandscapeRight, Self::LandscapeLeft, Self::Portrait];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::LandscapeRight => "Ngang phải",
+            Self::LandscapeLeft => "Ngang trái",
+            Self::Portrait => "Dọc",
+        }
+    }
 }
 
 fn default_protocol_version() -> u8 {
@@ -197,6 +220,10 @@ pub struct StatusPayload {
     pub orientation: StreamOrientation,
     #[serde(default)]
     pub dropped_frames: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal_state: Option<String>,
 }
 
 /// Thông điệp điều khiển JSON UTF-8 trao đổi giữa `Icam-server` và app iOS `Icam`.
@@ -233,9 +260,20 @@ impl ControlMessage {
     }
 
     pub fn set_lens(lens: CameraLens) -> Self {
+        Self::set_camera_options(Some(lens), None, None, None)
+    }
+
+    pub fn set_camera_options(
+        lens: Option<CameraLens>,
+        focus_exposure_locked: Option<bool>,
+        mirror_front: Option<bool>,
+        orientation: Option<StreamOrientation>,
+    ) -> Self {
         Self::SetCamera(SetCameraPayload {
-            lens: Some(lens),
-            ..Default::default()
+            lens,
+            focus_exposure_locked,
+            mirror_front,
+            orientation,
         })
     }
 
@@ -246,11 +284,15 @@ impl ControlMessage {
         })
     }
 
-    pub fn set_audio_default(enabled: bool) -> Self {
+    pub fn set_audio(enabled: bool, mode: AudioMode) -> Self {
         Self::SetAudio(SetAudioPayload {
             enabled: Some(enabled),
-            mode: Some(AudioMode::Raw),
+            mode: Some(mode),
         })
+    }
+
+    pub fn set_audio_default(enabled: bool) -> Self {
+        Self::set_audio(enabled, AudioMode::Raw)
     }
 
     pub fn set_dim_screen(enabled: bool) -> Self {
@@ -290,6 +332,8 @@ mod tests {
                 focus_exposure_locked: false,
                 orientation: StreamOrientation::LandscapeRight,
                 dropped_frames: 0,
+                battery_percent: Some(85),
+                thermal_state: Some("nominal".to_string()),
             }),
         ];
 
@@ -322,5 +366,70 @@ mod tests {
         let ios_hello = br#"{"type":"hello","payload":{"device_name":"iPhone 17","protocol_version":1,"app_version":"0.1.0","available_lenses":["ultra_wide","wide","telephoto","front"],"active_lens":"wide","preset":"1080p60","bitrate_bps":10000000,"audio_enabled":true,"audio_mode":"raw","audio_sample_rate":48000,"audio_channels":1,"orientation":"landscape_right"}}"#;
         let parsed = ControlMessage::from_json_bytes(ios_hello).expect("parse iOS hello");
         assert!(matches!(parsed, ControlMessage::Hello(p) if p.device_name == "iPhone 17"));
+    }
+
+    #[test]
+    fn status_payload_handles_optional_battery_and_thermal() {
+        let minimal_json = br#"{"type":"status","payload":{"active_lens":"wide","preset":"1080p30","fps":29.97,"bitrate_bps":6000000,"audio_enabled":true,"audio_mode":"raw","dim_screen":false,"focus_exposure_locked":false,"orientation":"landscape_right","dropped_frames":1}}"#;
+        let parsed = ControlMessage::from_json_bytes(minimal_json).expect("parse minimal status");
+        let ControlMessage::Status(status) = parsed else {
+            panic!("phải là ControlMessage::Status");
+        };
+        assert_eq!(status.battery_percent, None);
+        assert_eq!(status.thermal_state, None);
+
+        let reencoded = String::from_utf8(
+            ControlMessage::Status(status)
+                .to_json_bytes()
+                .expect("serialize minimal status"),
+        )
+        .expect("utf-8");
+        assert!(!reencoded.contains("battery_percent"));
+        assert!(!reencoded.contains("thermal_state"));
+
+        let full_json = br#"{"type":"status","payload":{"active_lens":"wide","preset":"1080p30","fps":30.0,"bitrate_bps":6000000,"audio_enabled":true,"audio_mode":"voice_chat","dim_screen":true,"focus_exposure_locked":true,"orientation":"portrait","dropped_frames":0,"battery_percent":74,"thermal_state":"fair"}}"#;
+        let full = ControlMessage::from_json_bytes(full_json).expect("parse full status");
+        let ControlMessage::Status(full_status) = full else {
+            panic!("phải là ControlMessage::Status");
+        };
+        assert_eq!(full_status.battery_percent, Some(74));
+        assert_eq!(full_status.thermal_state.as_deref(), Some("fair"));
+    }
+
+    #[test]
+    fn helper_builders_encode_expected_fields() {
+        let audio = ControlMessage::set_audio(false, AudioMode::VoiceChat)
+            .to_json_bytes()
+            .expect("serialize set_audio");
+        assert_eq!(
+            String::from_utf8(audio).expect("utf-8"),
+            r#"{"type":"set_audio","payload":{"enabled":false,"mode":"voice_chat"}}"#
+        );
+
+        let cam = ControlMessage::set_camera_options(
+            Some(CameraLens::Front),
+            Some(true),
+            Some(true),
+            Some(StreamOrientation::Portrait),
+        )
+        .to_json_bytes()
+        .expect("serialize set_camera_options");
+        assert_eq!(
+            String::from_utf8(cam).expect("utf-8"),
+            r#"{"type":"set_camera","payload":{"lens":"front","focus_exposure_locked":true,"mirror_front":true,"orientation":"portrait"}}"#
+        );
+
+        let only_orientation = ControlMessage::set_camera_options(
+            None,
+            None,
+            None,
+            Some(StreamOrientation::LandscapeLeft),
+        )
+        .to_json_bytes()
+        .expect("serialize orientation only");
+        assert_eq!(
+            String::from_utf8(only_orientation).expect("utf-8"),
+            r#"{"type":"set_camera","payload":{"orientation":"landscape_left"}}"#
+        );
     }
 }

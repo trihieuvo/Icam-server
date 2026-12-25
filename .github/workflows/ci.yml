@@ -70,11 +70,12 @@ jobs:
 
       - name: Package release archive
         run: |
-          mkdir -p dist/icam-server-linux-x86_64/docs
+          mkdir -p dist/icam-server-linux-x86_64/docs dist/icam-server-linux-x86_64/packaging
           cp target/release/icam-server dist/icam-server-linux-x86_64/
           cp target/release/icam-gui dist/icam-server-linux-x86_64/
           cp README.md dist/icam-server-linux-x86_64/
           cp docs/LINUX_SETUP.md dist/icam-server-linux-x86_64/docs/
+          cp packaging/* dist/icam-server-linux-x86_64/packaging/
           tar -C dist -czf dist/icam-server-linux-x86_64.tar.gz icam-server-linux-x86_64
 
       - name: Upload release artifact

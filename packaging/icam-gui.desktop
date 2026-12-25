@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Icam Server
+GenericName=iPhone Webcam & Microphone Server
+Comment=Biến iPhone thành webcam ảo và micro ảo trên Linux qua USB hoặc Wi-Fi
+Exec=icam-gui
+Icon=camera-web
+Terminal=false
+Categories=AudioVideo;Video;Network;
+Keywords=iphone;camera;webcam;microphone;icam;v4l2;pipewire;

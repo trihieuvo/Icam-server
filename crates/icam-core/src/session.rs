@@ -367,6 +367,15 @@ fn run_single_connection(
             StreamKind::Control => {
                 if let Ok(msg) = ControlMessage::from_json_bytes(&frame.payload) {
                     update_snapshot(snapshot, |snap| {
+                        match &msg {
+                            ControlMessage::Hello(hello) => {
+                                snap.remote_hello = Some(hello.clone());
+                            }
+                            ControlMessage::Status(status) => {
+                                snap.remote_status = Some(status.clone());
+                            }
+                            _ => {}
+                        }
                         snap.last_status = Some(msg);
                     });
                 }

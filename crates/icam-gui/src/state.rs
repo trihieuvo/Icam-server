@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::thread::JoinHandle;
 
 use icam_core::{
@@ -8,10 +9,16 @@ use icam_linux::{
     EnvironmentReport, PipeWireMicConfig, PipeWireMicSink, V4l2Config, V4l2FfmpegSink,
     probe_environment,
 };
-use icam_protocol::{CameraLens, ControlMessage, DEFAULT_PORT, VideoPreset};
+use icam_protocol::{
+    AudioMode, CameraLens, ControlMessage, DEFAULT_PORT, StreamOrientation, VideoPreset,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::config::{AppConfig, default_config_path, load_from_path, save_to_path};
 
 /// Chế độ kết nối được chọn trên giao diện.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ConnectionMode {
     Usb,
     Wifi,
@@ -26,6 +33,19 @@ impl ConnectionMode {
     }
 }
 
+/// Kiểm tra một ký tự có hợp lệ trong địa chỉ host / IP / port Wi-Fi hay không.
+pub const fn is_valid_wifi_addr_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '.' | ':' | '-' | '[' | ']')
+}
+
+/// Lọc chuỗi đầu vào chỉ giữ các ký tự hợp lệ cho địa chỉ Wi-Fi.
+pub fn sanitize_wifi_addr(input: &str) -> String {
+    input
+        .chars()
+        .filter(|&ch| is_valid_wifi_addr_char(ch))
+        .collect()
+}
+
 /// Trạng thái thuần Rust cho giao diện `icam-gui` (tách khỏi `gpui` để unit test headless).
 pub struct GuiState {
     pub mode: ConnectionMode,
@@ -34,39 +54,87 @@ pub struct GuiState {
     pub selected_lens: CameraLens,
     pub selected_preset: VideoPreset,
     pub audio_enabled: bool,
+    pub audio_mode: AudioMode,
+    pub orientation: StreamOrientation,
+    pub mirror_front: bool,
+    pub focus_exposure_locked: bool,
     pub dim_screen: bool,
     pub note: String,
     pub env_report: EnvironmentReport,
     pub discovered: Vec<DiscoveredDevice>,
     pub snapshot: SessionSnapshot,
+    config_path: Option<PathBuf>,
     controller: Option<SessionController>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl GuiState {
     pub fn new(initial_wifi_addr: Option<String>) -> Self {
+        Self::with_config_path(initial_wifi_addr, default_config_path())
+    }
+
+    pub fn with_config_path(
+        initial_wifi_addr: Option<String>,
+        config_path: Option<PathBuf>,
+    ) -> Self {
         let env_report = probe_environment();
-        let video_device = env_report
-            .default_video_device()
-            .unwrap_or_else(|| "/dev/video2".to_string());
+        let saved = config_path
+            .as_deref()
+            .and_then(|path| load_from_path(path).ok())
+            .unwrap_or_default();
+
+        let video_device = if env_report.video_devices.contains(&saved.video_device) {
+            saved.video_device.clone()
+        } else {
+            env_report
+                .default_video_device()
+                .unwrap_or_else(|| saved.video_device.clone())
+        };
+
         let wifi_addr = initial_wifi_addr
             .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| format!("192.168.1.50:{DEFAULT_PORT}"));
+            .unwrap_or(saved.wifi_addr);
 
         Self {
-            mode: ConnectionMode::Usb,
+            mode: saved.mode,
             wifi_addr,
             video_device,
-            selected_lens: CameraLens::Wide,
-            selected_preset: VideoPreset::P1080_30,
-            audio_enabled: true,
+            selected_lens: saved.selected_lens,
+            selected_preset: saved.selected_preset,
+            audio_enabled: saved.audio_enabled,
+            audio_mode: saved.audio_mode,
+            orientation: saved.orientation,
+            mirror_front: saved.mirror_front,
+            focus_exposure_locked: saved.focus_exposure_locked,
             dim_screen: false,
             note: "Sẵn sàng kết nối iPhone.".to_string(),
             env_report,
             discovered: Vec::new(),
             snapshot: SessionSnapshot::default(),
+            config_path,
             controller: None,
             worker: None,
+        }
+    }
+
+    pub fn to_config(&self) -> AppConfig {
+        AppConfig {
+            mode: self.mode,
+            wifi_addr: self.wifi_addr.clone(),
+            video_device: self.video_device.clone(),
+            selected_lens: self.selected_lens,
+            selected_preset: self.selected_preset,
+            audio_enabled: self.audio_enabled,
+            audio_mode: self.audio_mode,
+            orientation: self.orientation,
+            mirror_front: self.mirror_front,
+            focus_exposure_locked: self.focus_exposure_locked,
+        }
+    }
+
+    fn persist_config(&self) {
+        if let Some(path) = &self.config_path {
+            let _ = save_to_path(path, &self.to_config());
         }
     }
 
@@ -80,8 +148,14 @@ impl GuiState {
 
     pub fn refresh_environment(&mut self) {
         self.env_report = probe_environment();
-        if let Some(default_dev) = self.env_report.default_video_device() {
+        let missing_current = !self.env_report.video_devices.is_empty()
+            && !self.env_report.video_devices.contains(&self.video_device);
+        if let Some(default_dev) = missing_current
+            .then(|| self.env_report.default_video_device())
+            .flatten()
+        {
             self.video_device = default_dev;
+            self.persist_config();
         }
         self.note = "Đã cập nhật trạng thái môi trường Linux.".to_string();
     }
@@ -97,6 +171,7 @@ impl GuiState {
                 .find(|dev| dev.transport == DeviceTransport::Wifi)
             {
                 self.wifi_addr = format!("{}:{}", first_wifi.address, first_wifi.port);
+                self.persist_config();
             }
         }
         self.discovered = devices;
@@ -117,11 +192,45 @@ impl GuiState {
                 self.note = format!("Đã chọn Wi-Fi: {}", self.wifi_addr);
             }
         }
+        self.persist_config();
     }
 
     pub fn set_mode(&mut self, mode: ConnectionMode) {
         self.mode = mode;
+        self.persist_config();
         self.note = format!("Chế độ kết nối: {}", mode.label());
+    }
+
+    pub fn append_wifi_text(&mut self, text: &str) -> bool {
+        let clean = sanitize_wifi_addr(text);
+        if clean.is_empty() {
+            return false;
+        }
+        self.wifi_addr.push_str(&clean);
+        self.persist_config();
+        true
+    }
+
+    pub fn backspace_wifi_addr(&mut self) -> bool {
+        if self.wifi_addr.pop().is_some() {
+            self.persist_config();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear_wifi_addr(&mut self) {
+        if !self.wifi_addr.is_empty() {
+            self.wifi_addr.clear();
+            self.persist_config();
+        }
+    }
+
+    pub fn set_video_device(&mut self, device: String) {
+        self.video_device = device.clone();
+        self.persist_config();
+        self.note = format!("Thiết bị video: {device}");
     }
 
     pub fn toggle_connection(&mut self) {
@@ -193,6 +302,7 @@ impl GuiState {
 
     pub fn set_lens(&mut self, lens: CameraLens) {
         self.selected_lens = lens;
+        self.persist_config();
         self.send_or_note(
             ControlMessage::set_lens(lens),
             format!("Ống kính: {}", lens.label()),
@@ -201,18 +311,62 @@ impl GuiState {
 
     pub fn set_preset(&mut self, preset: VideoPreset) {
         self.selected_preset = preset;
+        self.persist_config();
         self.send_or_note(
             ControlMessage::set_video_preset(preset),
             format!("Chất lượng: {}", preset.label()),
         );
     }
 
+    pub fn set_audio_mode(&mut self, mode: AudioMode) {
+        self.audio_mode = mode;
+        self.persist_config();
+        self.send_or_note(
+            ControlMessage::set_audio(self.audio_enabled, self.audio_mode),
+            format!("Chế độ Micro: {}", mode.label()),
+        );
+    }
+
     pub fn toggle_audio(&mut self) {
         self.audio_enabled = !self.audio_enabled;
+        self.persist_config();
         let label = if self.audio_enabled { "bật" } else { "tắt" };
         self.send_or_note(
-            ControlMessage::set_audio_default(self.audio_enabled),
-            format!("Micro RAW 48kHz: {label}"),
+            ControlMessage::set_audio(self.audio_enabled, self.audio_mode),
+            format!("Micro {}: {label}", self.audio_mode.label()),
+        );
+    }
+
+    pub fn set_orientation(&mut self, orientation: StreamOrientation) {
+        self.orientation = orientation;
+        self.persist_config();
+        self.send_or_note(
+            ControlMessage::set_camera_options(None, None, None, Some(orientation)),
+            format!("Hướng xoay: {}", orientation.label()),
+        );
+    }
+
+    pub fn toggle_mirror_front(&mut self) {
+        self.mirror_front = !self.mirror_front;
+        self.persist_config();
+        let label = if self.mirror_front { "bật" } else { "tắt" };
+        self.send_or_note(
+            ControlMessage::set_camera_options(None, None, Some(self.mirror_front), None),
+            format!("Lật gương camera trước: {label}"),
+        );
+    }
+
+    pub fn toggle_focus_exposure_locked(&mut self) {
+        self.focus_exposure_locked = !self.focus_exposure_locked;
+        self.persist_config();
+        let label = if self.focus_exposure_locked {
+            "đã khóa"
+        } else {
+            "tự động"
+        };
+        self.send_or_note(
+            ControlMessage::set_camera_options(None, Some(self.focus_exposure_locked), None, None),
+            format!("AE/AF: {label}"),
         );
     }
 
@@ -276,7 +430,20 @@ pub fn audio_bar_fraction(peak: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     use super::*;
+
+    fn temp_config_file(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir()
+            .join(format!("icam-gui-state-{}-{nanos}", std::process::id()))
+            .join(name)
+    }
 
     #[test]
     fn exposes_expected_video_presets() {
@@ -304,27 +471,60 @@ mod tests {
     }
 
     #[test]
-    fn updates_local_preferences_without_active_session() {
-        let mut state = GuiState::new(Some("10.0.0.5:54321".to_string()));
+    fn sanitizes_and_edits_wifi_address() {
+        assert_eq!(
+            sanitize_wifi_addr("  192.168.1.50:54321\n!@# "),
+            "192.168.1.50:54321"
+        );
+        assert_eq!(sanitize_wifi_addr("[fe80::1]:54321"), "[fe80::1]:54321");
+
+        let mut state = GuiState::with_config_path(Some("10.0.0.1".to_string()), None);
+        assert!(!state.append_wifi_text("   \n"));
+        assert!(state.append_wifi_text(":54321$"));
+        assert_eq!(state.wifi_addr, "10.0.0.1:54321");
+        assert!(state.backspace_wifi_addr());
+        assert_eq!(state.wifi_addr, "10.0.0.1:5432");
+        state.clear_wifi_addr();
+        assert_eq!(state.wifi_addr, "");
+        assert!(!state.backspace_wifi_addr());
+    }
+
+    #[test]
+    fn updates_local_preferences_and_persists_config() {
+        let cfg_path = temp_config_file("config.json");
+        let cfg_dir = cfg_path.parent().expect("parent").to_path_buf();
+        let mut state =
+            GuiState::with_config_path(Some("10.0.0.5:54321".to_string()), Some(cfg_path.clone()));
         assert_eq!(state.wifi_addr, "10.0.0.5:54321");
         assert!(!state.is_active());
 
         state.set_mode(ConnectionMode::Wifi);
-        assert_eq!(state.mode, ConnectionMode::Wifi);
-
+        state.set_video_device("/dev/video7".to_string());
         state.set_lens(CameraLens::UltraWide);
-        assert_eq!(state.selected_lens, CameraLens::UltraWide);
-
         state.set_preset(VideoPreset::P1080_60);
-        assert_eq!(state.selected_preset, VideoPreset::P1080_60);
-
+        state.set_audio_mode(AudioMode::VoiceChat);
         state.toggle_audio();
-        assert!(!state.audio_enabled);
-
+        state.set_orientation(StreamOrientation::Portrait);
+        state.toggle_mirror_front();
+        state.toggle_focus_exposure_locked();
         state.toggle_dim_screen();
-        assert!(state.dim_screen);
-
         state.request_keyframe();
+
+        assert_eq!(state.mode, ConnectionMode::Wifi);
+        assert_eq!(state.video_device, "/dev/video7");
+        assert_eq!(state.selected_lens, CameraLens::UltraWide);
+        assert_eq!(state.selected_preset, VideoPreset::P1080_60);
+        assert_eq!(state.audio_mode, AudioMode::VoiceChat);
+        assert!(!state.audio_enabled);
+        assert_eq!(state.orientation, StreamOrientation::Portrait);
+        assert!(state.mirror_front);
+        assert!(state.focus_exposure_locked);
+        assert!(state.dim_screen);
         assert!(state.note.contains("Keyframe"));
+
+        let reloaded = load_from_path(&cfg_path).expect("phải đọc lại config đã tự lưu");
+        assert_eq!(reloaded, state.to_config());
+
+        let _ = fs::remove_dir_all(&cfg_dir);
     }
 }

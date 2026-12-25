@@ -72,7 +72,44 @@ chmod +x icam-server icam-gui
 ./icam-gui 192.168.1.50:54321
 ```
 
-## 5. Khắc phục sự cố nhanh
+### Phím tắt nhập địa chỉ Wi-Fi trong `icam-gui`
+
+Click vào ô **Địa chỉ Wi-Fi** (viền chuyển xanh lá kèm con trỏ `|`):
+
+- Gõ trực tiếp ký tự hợp lệ cho host / IP / port (`0-9`, `a-z`, `A-Z`, `.`, `:`, `-`, `[`, `]`).
+- `Backspace` / `Delete`: xóa ký tự cuối.
+- `Ctrl+V`: dán địa chỉ từ clipboard (tự lọc ký tự không hợp lệ).
+- `Ctrl+U`: xóa nhanh toàn bộ ô nhập.
+- `Enter`: chuyển sang chế độ Wi-Fi LAN và kết nối ngay.
+
+Cấu hình (chế độ kết nối, địa chỉ Wi-Fi, `/dev/video*`, ống kính, chất lượng, chế độ micro, hướng xoay, lật gương camera trước, khóa AE/AF) được tự động lưu tại `$XDG_CONFIG_HOME/icam/config.json` (mặc định `~/.config/icam/config.json`).
+
+## 5. Cài đặt vào desktop (`.desktop`) và chạy nền (`systemd --user`)
+
+Sau khi giải nén release tarball:
+
+```bash
+mkdir -p ~/.local/bin ~/.local/share/applications ~/.config/systemd/user
+cp icam-server icam-gui ~/.local/bin/
+cp packaging/icam-gui.desktop ~/.local/share/applications/
+cp packaging/icam-server.service ~/.config/systemd/user/
+```
+
+Cập nhật menu ứng dụng (nếu desktop yêu cầu):
+
+```bash
+update-desktop-database ~/.local/share/applications || true
+```
+
+Muốn tự động chạy bridge USB ở nền khi đăng nhập (tùy chọn, chỉnh `--video-dev` trong file nếu cần):
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now icam-server.service
+systemctl --user status icam-server.service
+```
+
+## 6. Khắc phục sự cố nhanh
 
 - **`/var/run/usbmuxd` không tồn tại:** chạy `sudo systemctl start usbmuxd`, rút/cắm lại cáp Lightning/USB-C và bấm **Trust** trên iPhone.
 - **Không thấy camera ảo trong trình duyệt/OBS:** thêm `exclusive_caps=1` khi `modprobe v4l2loopback`.

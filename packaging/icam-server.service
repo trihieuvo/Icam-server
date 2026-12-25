@@ -1,0 +1,13 @@
+[Unit]
+Description=Icam Server (iPhone USB webcam & microphone bridge)
+After=pipewire.service pipewire-pulse.service
+Wants=pipewire.service pipewire-pulse.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/icam-server connect --usb --video-dev /dev/video2
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

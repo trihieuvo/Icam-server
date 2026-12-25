@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use icam_protocol::{ControlMessage, PacketHeader, StreamKind};
+use icam_protocol::{ControlMessage, HelloPayload, PacketHeader, StatusPayload, StreamKind};
 
 use crate::session::SessionState;
 
@@ -58,6 +58,8 @@ pub struct SessionSnapshot {
     pub state: SessionState,
     pub endpoint: String,
     pub stats: StreamStats,
+    pub remote_hello: Option<HelloPayload>,
+    pub remote_status: Option<StatusPayload>,
     pub last_status: Option<ControlMessage>,
     pub last_error: Option<String>,
 }
@@ -68,6 +70,8 @@ impl Default for SessionSnapshot {
             state: SessionState::Idle,
             endpoint: String::new(),
             stats: StreamStats::default(),
+            remote_hello: None,
+            remote_status: None,
             last_status: None,
             last_error: None,
         }
