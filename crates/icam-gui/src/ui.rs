@@ -2,14 +2,39 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    Context, FocusHandle, FontWeight, KeyDownEvent, ObjectFit, RenderImage, SharedString, Window,
-    div, img, prelude::*, px, rgb,
+    App, Context, FocusHandle, FontWeight, KeyBinding, KeyDownEvent, MouseButton, ObjectFit,
+    RenderImage, SharedString, Window, actions, div, img, prelude::*, px, rgb,
 };
 use icam_linux::{PreviewConfig, PreviewFrame};
 use icam_protocol::{AudioMode, CameraLens, StreamOrientation, VideoPreset};
 use image::{Frame, RgbaImage};
 
 use crate::state::{ConnectionMode, GuiState, audio_bar_fraction, format_bytes};
+
+actions!(
+    wifi_input,
+    [WifiBackspace, WifiDelete, WifiClear, WifiPaste, WifiSubmit]
+);
+
+/// Đăng ký phím tắt cho ô nhập địa chỉ Wi-Fi trong GPUI.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("backspace", WifiBackspace, Some("WifiInput")),
+        KeyBinding::new("shift-backspace", WifiBackspace, Some("WifiInput")),
+        KeyBinding::new("ctrl-backspace", WifiClear, Some("WifiInput")),
+        KeyBinding::new("delete", WifiDelete, Some("WifiInput")),
+        KeyBinding::new("ctrl-v", WifiPaste, Some("WifiInput")),
+        KeyBinding::new("ctrl-u", WifiClear, Some("WifiInput")),
+        KeyBinding::new("enter", WifiSubmit, Some("WifiInput")),
+    ]);
+}
+
+/// Kiểm tra một sự kiện phím có phải thao tác xóa lùi / xóa ký tự hay không.
+pub fn is_delete_key(key: &str, key_char: Option<&str>) -> bool {
+    key.eq_ignore_ascii_case("backspace")
+        || key.eq_ignore_ascii_case("delete")
+        || matches!(key_char, Some("\u{8}" | "\u{7f}"))
+}
 
 const BG_CANVAS: u32 = 0x0f1115;
 const BG_SURFACE: u32 = 0x171b22;
@@ -41,10 +66,10 @@ impl IcamGuiApp {
             let mut tick: u8 = 0;
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(50))
+                    .timer(Duration::from_millis(33))
                     .await;
                 tick = tick.saturating_add(1);
-                let should_refresh_stats = tick >= 5;
+                let should_refresh_stats = tick >= 8;
                 if should_refresh_stats {
                     tick = 0;
                 }
@@ -69,6 +94,49 @@ impl IcamGuiApp {
         }
     }
 
+    fn on_wifi_backspace(
+        &mut self,
+        _: &WifiBackspace,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.backspace_wifi_addr() {
+            cx.notify();
+        }
+        cx.stop_propagation();
+    }
+
+    fn on_wifi_delete(&mut self, _: &WifiDelete, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.backspace_wifi_addr() {
+            cx.notify();
+        }
+        cx.stop_propagation();
+    }
+
+    fn on_wifi_clear(&mut self, _: &WifiClear, _window: &mut Window, cx: &mut Context<Self>) {
+        self.state.clear_wifi_addr();
+        cx.notify();
+        cx.stop_propagation();
+    }
+
+    fn on_wifi_paste(&mut self, _: &WifiPaste, _window: &mut Window, cx: &mut Context<Self>) {
+        let pasted = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .is_some_and(|text| self.state.append_wifi_text(&text));
+        if pasted {
+            cx.notify();
+        }
+        cx.stop_propagation();
+    }
+
+    fn on_wifi_submit(&mut self, _: &WifiSubmit, _window: &mut Window, cx: &mut Context<Self>) {
+        self.state.set_mode(ConnectionMode::Wifi);
+        self.state.connect();
+        cx.notify();
+        cx.stop_propagation();
+    }
+
     fn on_wifi_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -80,21 +148,21 @@ impl IcamGuiApp {
         let mods = &keystroke.modifiers;
 
         if mods.control || mods.platform {
-            match key {
-                "v" | "V" => {
-                    let pasted = cx
-                        .read_from_clipboard()
-                        .and_then(|item| item.text())
-                        .is_some_and(|text| self.state.append_wifi_text(&text));
-                    if pasted {
-                        cx.notify();
-                    }
-                }
-                "u" | "U" => {
-                    self.state.clear_wifi_addr();
+            if key.eq_ignore_ascii_case("v") {
+                let pasted = cx
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .is_some_and(|text| self.state.append_wifi_text(&text));
+                if pasted {
                     cx.notify();
                 }
-                _ => {}
+                cx.stop_propagation();
+            } else if key.eq_ignore_ascii_case("u")
+                || is_delete_key(key, keystroke.key_char.as_deref())
+            {
+                self.state.clear_wifi_addr();
+                cx.notify();
+                cx.stop_propagation();
             }
             return;
         }
@@ -103,26 +171,24 @@ impl IcamGuiApp {
             return;
         }
 
-        match key {
-            "backspace" | "delete" => {
-                if self.state.backspace_wifi_addr() {
-                    cx.notify();
-                }
-            }
-            "enter" => {
-                self.state.set_mode(ConnectionMode::Wifi);
-                self.state.connect();
+        if is_delete_key(key, keystroke.key_char.as_deref()) {
+            if self.state.backspace_wifi_addr() {
                 cx.notify();
             }
-            _ => {
-                if let Some(ch) = keystroke.key_char.as_deref() {
-                    if self.state.append_wifi_text(ch) {
-                        cx.notify();
-                    }
-                } else if key.len() == 1 && self.state.append_wifi_text(key) {
-                    cx.notify();
-                }
+            cx.stop_propagation();
+        } else if key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("return") {
+            self.state.set_mode(ConnectionMode::Wifi);
+            self.state.connect();
+            cx.notify();
+            cx.stop_propagation();
+        } else if let Some(ch) = keystroke.key_char.as_deref() {
+            if self.state.append_wifi_text(ch) {
+                cx.notify();
+                cx.stop_propagation();
             }
+        } else if key.len() == 1 && self.state.append_wifi_text(key) {
+            cx.notify();
+            cx.stop_propagation();
         }
     }
 
@@ -234,6 +300,13 @@ impl Render for IcamGuiApp {
             "Bật xem trước"
         };
         let (preview_bg, preview_border) = toggle_colors(preview_enabled);
+        let ffplay_running = self.state.is_ffplay_running();
+        let ffplay_label = if ffplay_running {
+            "Đóng ffplay"
+        } else {
+            "Mở ffplay"
+        };
+        let (ffplay_bg, ffplay_border) = toggle_colors(ffplay_running);
 
         let video_ready = self.state.env_report.video_ready();
         let audio_ready = self.state.env_report.audio_ready();
@@ -529,18 +602,18 @@ impl Render for IcamGuiApp {
                                             .id("btn-open-ffplay")
                                             .px_3()
                                             .py_1()
-                                            .bg(rgb(BG_CONTROL))
+                                            .bg(rgb(ffplay_bg))
                                             .border_1()
-                                            .border_color(rgb(BORDER_SUBTLE))
+                                            .border_color(rgb(ffplay_border))
                                             .rounded_md()
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .cursor_pointer()
                                             .on_click(cx.listener(|this, _event, _window, cx| {
-                                                this.state.open_external_ffplay();
+                                                this.state.toggle_external_ffplay();
                                                 cx.notify();
                                             }))
-                                            .child("Mở ffplay"),
+                                            .child(ffplay_label),
                                     ),
                             ),
                     )
@@ -676,6 +749,7 @@ impl Render for IcamGuiApp {
                                     .child(
                                         div()
                                             .id("wifi-addr-input")
+                                            .key_context("WifiInput")
                                             .track_focus(&self.wifi_focus)
                                             .min_w(px(210.0))
                                             .px_3()
@@ -686,12 +760,76 @@ impl Render for IcamGuiApp {
                                             .rounded_md()
                                             .text_color(rgb(wifi_text_color))
                                             .cursor_pointer()
-                                            .on_click(cx.listener(|this, _ev, window, cx| {
-                                                window.focus(&this.wifi_focus, cx);
-                                                cx.notify();
-                                            }))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _ev, window, cx| {
+                                                    window.focus(&this.wifi_focus, cx);
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .on_action(cx.listener(Self::on_wifi_backspace))
+                                            .on_action(cx.listener(Self::on_wifi_delete))
+                                            .on_action(cx.listener(Self::on_wifi_clear))
+                                            .on_action(cx.listener(Self::on_wifi_paste))
+                                            .on_action(cx.listener(Self::on_wifi_submit))
                                             .on_key_down(cx.listener(Self::on_wifi_key_down))
                                             .child(wifi_display),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-wifi-backspace")
+                                            .px_2()
+                                            .py_1()
+                                            .bg(rgb(BG_CONTROL))
+                                            .border_1()
+                                            .border_color(rgb(BORDER_SUBTLE))
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _ev, window, cx| {
+                                                window.focus(&this.wifi_focus, cx);
+                                                this.state.backspace_wifi_addr();
+                                                cx.notify();
+                                            }))
+                                            .child("Lùi"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-wifi-clear")
+                                            .px_2()
+                                            .py_1()
+                                            .bg(rgb(BG_CONTROL))
+                                            .border_1()
+                                            .border_color(rgb(BORDER_SUBTLE))
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _ev, window, cx| {
+                                                window.focus(&this.wifi_focus, cx);
+                                                this.state.clear_wifi_addr();
+                                                cx.notify();
+                                            }))
+                                            .child("Xóa"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-wifi-paste")
+                                            .px_2()
+                                            .py_1()
+                                            .bg(rgb(BG_CONTROL))
+                                            .border_1()
+                                            .border_color(rgb(BORDER_SUBTLE))
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _ev, window, cx| {
+                                                window.focus(&this.wifi_focus, cx);
+                                                if let Some(text) = cx
+                                                    .read_from_clipboard()
+                                                    .and_then(|item| item.text())
+                                                {
+                                                    this.state.append_wifi_text(&text);
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child("Dán"),
                                     ),
                             )
                             .child(
@@ -1121,5 +1259,22 @@ impl Render for IcamGuiApp {
                     .text_color(rgb(TEXT_MUTED))
                     .child(note_text),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_delete_key;
+
+    #[test]
+    fn recognizes_backspace_and_delete_variants() {
+        assert!(is_delete_key("backspace", None));
+        assert!(is_delete_key("BackSpace", None));
+        assert!(is_delete_key("delete", None));
+        assert!(is_delete_key("Delete", None));
+        assert!(is_delete_key("", Some("\u{8}")));
+        assert!(is_delete_key("", Some("\u{7f}")));
+        assert!(!is_delete_key("enter", None));
+        assert!(!is_delete_key("a", Some("a")));
     }
 }

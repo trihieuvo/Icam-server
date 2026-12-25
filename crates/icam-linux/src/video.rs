@@ -180,14 +180,14 @@ pub fn build_ffmpeg_args(config: &V4l2Config) -> Vec<String> {
         "-hide_banner".to_string(),
         "-loglevel".to_string(),
         "warning".to_string(),
-        "-fflags".to_string(),
-        "nobuffer".to_string(),
         "-flags".to_string(),
         "low_delay".to_string(),
         "-probesize".to_string(),
-        "32".to_string(),
+        "65536".to_string(),
         "-analyzeduration".to_string(),
-        "0".to_string(),
+        "200000".to_string(),
+        "-framerate".to_string(),
+        "30".to_string(),
         "-f".to_string(),
         config.input_codec.ffmpeg_demuxer().to_string(),
         "-i".to_string(),
@@ -196,6 +196,8 @@ pub fn build_ffmpeg_args(config: &V4l2Config) -> Vec<String> {
 
     if let Some(dev) = config.normalized_device() {
         args.extend([
+            "-fps_mode".to_string(),
+            "passthrough".to_string(),
             "-f".to_string(),
             "v4l2".to_string(),
             "-pix_fmt".to_string(),
@@ -206,14 +208,14 @@ pub fn build_ffmpeg_args(config: &V4l2Config) -> Vec<String> {
 
     if let Some(preview) = config.preview {
         let filter = format!(
-            "scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2:color=black",
-            preview.width, preview.height, preview.width, preview.height
+            "fps={},scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2:color=black",
+            preview.fps, preview.width, preview.height, preview.width, preview.height
         );
         args.extend([
             "-vf".to_string(),
             filter,
-            "-r".to_string(),
-            preview.fps.to_string(),
+            "-fps_mode".to_string(),
+            "passthrough".to_string(),
             "-f".to_string(),
             "rawvideo".to_string(),
             "-pix_fmt".to_string(),
@@ -249,9 +251,9 @@ impl V4l2FfmpegSink {
         }
         if config
             .preview
-            .is_some_and(|preview| preview.frame_byte_len() == 0)
+            .is_some_and(|preview| preview.frame_byte_len() == 0 || preview.fps == 0)
         {
-            return Err("kích thước xem trước không hợp lệ".to_string());
+            return Err("kích thước hoặc FPS xem trước không hợp lệ".to_string());
         }
 
         let effective_slot = config.preview.map(|_| preview_slot.unwrap_or_default());
@@ -419,18 +421,20 @@ mod tests {
                 "-hide_banner",
                 "-loglevel",
                 "warning",
-                "-fflags",
-                "nobuffer",
                 "-flags",
                 "low_delay",
                 "-probesize",
-                "32",
+                "65536",
                 "-analyzeduration",
-                "0",
+                "200000",
+                "-framerate",
+                "30",
                 "-f",
                 "h264",
                 "-i",
                 "pipe:0",
+                "-fps_mode",
+                "passthrough",
                 "-f",
                 "v4l2",
                 "-pix_fmt",
@@ -448,10 +452,18 @@ mod tests {
             preview: None,
         };
         let args = build_ffmpeg_args(&cfg);
-        assert!(
-            args.windows(6)
-                .any(|w| w == ["-probesize", "32", "-analyzeduration", "0", "-f", "hevc"])
-        );
+        assert!(args.windows(8).any(|w| {
+            w == [
+                "-probesize",
+                "65536",
+                "-analyzeduration",
+                "200000",
+                "-framerate",
+                "30",
+                "-f",
+                "hevc",
+            ]
+        }));
         assert_eq!(args.last().map(String::as_str), Some("/dev/video5"));
     }
 
@@ -470,27 +482,29 @@ mod tests {
                 "-hide_banner",
                 "-loglevel",
                 "warning",
-                "-fflags",
-                "nobuffer",
                 "-flags",
                 "low_delay",
                 "-probesize",
-                "32",
+                "65536",
                 "-analyzeduration",
-                "0",
+                "200000",
+                "-framerate",
+                "30",
                 "-f",
                 "h264",
                 "-i",
                 "pipe:0",
+                "-fps_mode",
+                "passthrough",
                 "-f",
                 "v4l2",
                 "-pix_fmt",
                 "yuv420p",
                 "/dev/video2",
                 "-vf",
-                "scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2:color=black",
-                "-r",
-                "15",
+                "fps=15,scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2:color=black",
+                "-fps_mode",
+                "passthrough",
                 "-f",
                 "rawvideo",
                 "-pix_fmt",
@@ -516,22 +530,22 @@ mod tests {
                 "-hide_banner",
                 "-loglevel",
                 "warning",
-                "-fflags",
-                "nobuffer",
                 "-flags",
                 "low_delay",
                 "-probesize",
-                "32",
+                "65536",
                 "-analyzeduration",
-                "0",
+                "200000",
+                "-framerate",
+                "30",
                 "-f",
                 "h264",
                 "-i",
                 "pipe:0",
                 "-vf",
-                "scale=320:180:force_original_aspect_ratio=decrease,pad=320:180:(ow-iw)/2:(oh-ih)/2:color=black",
-                "-r",
-                "10",
+                "fps=10,scale=320:180:force_original_aspect_ratio=decrease,pad=320:180:(ow-iw)/2:(oh-ih)/2:color=black",
+                "-fps_mode",
+                "passthrough",
                 "-f",
                 "rawvideo",
                 "-pix_fmt",
@@ -646,5 +660,18 @@ mod tests {
             .err()
             .expect("phải báo lỗi khi kích thước preview bằng 0");
         assert!(err.contains("kích thước"));
+    }
+
+    #[test]
+    fn rejects_zero_fps_preview() {
+        let cfg = V4l2Config::preview_only(PreviewConfig {
+            width: 640,
+            height: 360,
+            fps: 0,
+        });
+        let err = V4l2FfmpegSink::spawn(&cfg)
+            .err()
+            .expect("phải báo lỗi khi FPS preview bằng 0");
+        assert!(err.contains("FPS"));
     }
 }

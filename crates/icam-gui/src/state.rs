@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::thread::JoinHandle;
 
 use icam_core::{
@@ -70,6 +70,7 @@ pub struct GuiState {
     config_path: Option<PathBuf>,
     controller: Option<SessionController>,
     worker: Option<JoinHandle<()>>,
+    ffplay_child: Option<Child>,
 }
 
 impl GuiState {
@@ -121,6 +122,7 @@ impl GuiState {
             config_path,
             controller: None,
             worker: None,
+            ffplay_child: None,
         }
     }
 
@@ -326,6 +328,7 @@ impl GuiState {
     }
 
     pub fn disconnect(&mut self) {
+        self.close_external_ffplay();
         if let Some(controller) = self.controller.take() {
             controller.stop();
         }
@@ -362,8 +365,47 @@ impl GuiState {
         Some(frame)
     }
 
+    pub fn is_ffplay_running(&mut self) -> bool {
+        let Some(child) = self.ffplay_child.as_mut() else {
+            return false;
+        };
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                self.ffplay_child = None;
+                false
+            }
+            Ok(None) => true,
+            Err(_) => {
+                self.ffplay_child = None;
+                false
+            }
+        }
+    }
+
+    pub fn close_external_ffplay(&mut self) -> bool {
+        let Some(mut child) = self.ffplay_child.take() else {
+            return false;
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        true
+    }
+
+    pub fn toggle_external_ffplay(&mut self) {
+        if self.is_ffplay_running() {
+            self.close_external_ffplay();
+            self.note = format!(
+                "Đã đóng ffplay (trả lại {} cho trình duyệt/OBS).",
+                self.video_device
+            );
+        } else {
+            self.open_external_ffplay();
+        }
+    }
+
     pub fn open_external_ffplay(&mut self) {
-        let device = self.video_device.trim();
+        self.close_external_ffplay();
+        let device = self.video_device.trim().to_string();
         if device.is_empty() {
             self.note = "Chưa chọn thiết bị /dev/video* để mở ffplay.".to_string();
             return;
@@ -384,15 +426,18 @@ impl GuiState {
                 "low_delay",
                 "-window_title",
                 "Icam",
-                device,
+                &device,
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
         {
-            Ok(_child) => {
-                self.note = format!("Đã mở ffplay cho {device}.");
+            Ok(child) => {
+                self.ffplay_child = Some(child);
+                self.note = format!(
+                    "Đã mở ffplay cho {device} (đóng ffplay trước khi bật camera trên trình duyệt/OBS)."
+                );
             }
             Err(err) => {
                 self.note = format!("Không mở được ffplay: {err}");
@@ -505,6 +550,7 @@ impl GuiState {
 
 impl Drop for GuiState {
     fn drop(&mut self) {
+        self.close_external_ffplay();
         if let Some(controller) = self.controller.take() {
             controller.stop();
         }
@@ -690,5 +736,12 @@ mod tests {
         assert!(state.note.contains("bật"));
 
         let _ = fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[test]
+    fn ffplay_lifecycle_defaults_to_stopped() {
+        let mut state = GuiState::with_config_path(None, None);
+        assert!(!state.is_ffplay_running());
+        assert!(!state.close_external_ffplay());
     }
 }
