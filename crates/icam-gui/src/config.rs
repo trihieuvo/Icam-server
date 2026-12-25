@@ -2,6 +2,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use icam_linux::DEFAULT_AUDIO_GAIN_PERCENT;
 use icam_protocol::{AudioMode, CameraLens, DEFAULT_PORT, StreamOrientation, VideoPreset};
 use serde::{Deserialize, Serialize};
 
@@ -9,6 +10,10 @@ use crate::state::ConnectionMode;
 
 const fn default_true() -> bool {
     true
+}
+
+const fn default_audio_gain_percent() -> u16 {
+    DEFAULT_AUDIO_GAIN_PERCENT
 }
 
 /// Cấu hình người dùng của `icam-gui`, lưu tại `$XDG_CONFIG_HOME/icam/config.json`.
@@ -22,6 +27,8 @@ pub struct AppConfig {
     pub selected_preset: VideoPreset,
     pub audio_enabled: bool,
     pub audio_mode: AudioMode,
+    #[serde(default = "default_audio_gain_percent")]
+    pub audio_gain_percent: u16,
     pub orientation: StreamOrientation,
     pub mirror_front: bool,
     pub focus_exposure_locked: bool,
@@ -39,6 +46,7 @@ impl Default for AppConfig {
             selected_preset: VideoPreset::P1080_30,
             audio_enabled: true,
             audio_mode: AudioMode::Raw,
+            audio_gain_percent: DEFAULT_AUDIO_GAIN_PERCENT,
             orientation: StreamOrientation::LandscapeRight,
             mirror_front: false,
             focus_exposure_locked: false,
@@ -105,6 +113,7 @@ mod tests {
             selected_preset: VideoPreset::P1080_60,
             audio_enabled: false,
             audio_mode: AudioMode::VoiceChat,
+            audio_gain_percent: 200,
             orientation: StreamOrientation::Portrait,
             mirror_front: true,
             focus_exposure_locked: true,
@@ -132,6 +141,7 @@ mod tests {
         assert_eq!(loaded.selected_lens, CameraLens::Wide);
         assert_eq!(loaded.selected_preset, VideoPreset::P1080_30);
         assert_eq!(loaded.audio_mode, AudioMode::Raw);
+        assert_eq!(loaded.audio_gain_percent, DEFAULT_AUDIO_GAIN_PERCENT);
         assert_eq!(loaded.orientation, StreamOrientation::LandscapeRight);
         assert!(loaded.audio_enabled);
         assert!(!loaded.mirror_front);

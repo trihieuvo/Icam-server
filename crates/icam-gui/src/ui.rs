@@ -5,7 +5,7 @@ use gpui::{
     App, Context, FocusHandle, FontWeight, KeyBinding, KeyDownEvent, MouseButton, ObjectFit,
     RenderImage, SharedString, Window, actions, div, img, prelude::*, px, rgb,
 };
-use icam_linux::{PreviewConfig, PreviewFrame};
+use icam_linux::{AUDIO_GAIN_PRESETS, PreviewConfig, PreviewFrame};
 use icam_protocol::{AudioMode, CameraLens, StreamOrientation, VideoPreset};
 use image::{Frame, RgbaImage};
 
@@ -381,6 +381,7 @@ impl Render for IcamGuiApp {
         let selected_preset = self.state.selected_preset;
         let audio_enabled = self.state.audio_enabled;
         let audio_mode = self.state.audio_mode;
+        let audio_gain_percent = self.state.audio_gain_percent;
         let orientation = self.state.orientation;
         let mirror_front = self.state.mirror_front;
         let focus_exposure_locked = self.state.focus_exposure_locked;
@@ -1131,6 +1132,32 @@ impl Render for IcamGuiApp {
                                         cx.notify();
                                     }))
                                     .child(item.label())
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child("Khuếch đại:"),
+                            )
+                            .children(AUDIO_GAIN_PRESETS.into_iter().map(|pct| {
+                                let (bg, border) = toggle_colors(pct == audio_gain_percent);
+                                let label = format!("{:.1}x", f32::from(pct) / 100.0);
+                                div()
+                                    .id(SharedString::from(format!("audio-gain-{pct}")))
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .bg(rgb(bg))
+                                    .border_color(rgb(border))
+                                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                                        this.state.set_audio_gain_percent(pct);
+                                        cx.notify();
+                                    }))
+                                    .child(label)
                             })),
                     )
                     .child(
