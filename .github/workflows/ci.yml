@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - dev
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+      - dev
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Linux x86_64 (fmt, clippy, test, release)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install Linux dependencies for GPUI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            clang \
+            cmake \
+            libclang-dev \
+            libx11-xcb-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libxcb-xkb-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxcb-render0-dev \
+            libwayland-dev \
+            libvulkan-dev \
+            libfontconfig1-dev \
+            libssl-dev \
+            libzstd-dev \
+            libasound2-dev
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --workspace
+
+      - name: Build release binaries
+        run: cargo build --release --bin icam-server --bin icam-gui
+
+      - name: Package release archive
+        run: |
+          mkdir -p dist/icam-server-linux-x86_64/docs
+          cp target/release/icam-server dist/icam-server-linux-x86_64/
+          cp target/release/icam-gui dist/icam-server-linux-x86_64/
+          cp README.md dist/icam-server-linux-x86_64/
+          cp docs/LINUX_SETUP.md dist/icam-server-linux-x86_64/docs/
+          tar -C dist -czf dist/icam-server-linux-x86_64.tar.gz icam-server-linux-x86_64
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: icam-server-linux-x86_64
+          path: dist/icam-server-linux-x86_64.tar.gz
+          if-no-files-found: error

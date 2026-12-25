@@ -1,0 +1,18 @@
+[package]
+name = "icam-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "icam-server"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+icam-core.workspace = true
+icam-linux.workspace = true
+icam-protocol.workspace = true

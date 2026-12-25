@@ -1,0 +1,20 @@
+[package]
+name = "icam-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "icam-gui"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+gpui.workspace = true
+gpui_platform.workspace = true
+icam-core.workspace = true
+icam-linux.workspace = true
+icam-protocol.workspace = true
