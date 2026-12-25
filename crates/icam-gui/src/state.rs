@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::thread::JoinHandle;
 
 use icam_core::{
@@ -6,8 +7,8 @@ use icam_core::{
     SessionController, SessionSnapshot, SessionState, StreamSession, VideoSink, discover_all,
 };
 use icam_linux::{
-    EnvironmentReport, PipeWireMicConfig, PipeWireMicSink, V4l2Config, V4l2FfmpegSink,
-    probe_environment,
+    EnvironmentReport, PipeWireMicConfig, PipeWireMicSink, PreviewConfig, PreviewFrame,
+    PreviewFrameSlot, V4l2Config, V4l2FfmpegSink, probe_environment,
 };
 use icam_protocol::{
     AudioMode, CameraLens, ControlMessage, DEFAULT_PORT, StreamOrientation, VideoPreset,
@@ -58,11 +59,14 @@ pub struct GuiState {
     pub orientation: StreamOrientation,
     pub mirror_front: bool,
     pub focus_exposure_locked: bool,
+    pub preview_enabled: bool,
+    pub preview_frames_received: u64,
     pub dim_screen: bool,
     pub note: String,
     pub env_report: EnvironmentReport,
     pub discovered: Vec<DiscoveredDevice>,
     pub snapshot: SessionSnapshot,
+    preview_slot: PreviewFrameSlot,
     config_path: Option<PathBuf>,
     controller: Option<SessionController>,
     worker: Option<JoinHandle<()>>,
@@ -106,11 +110,14 @@ impl GuiState {
             orientation: saved.orientation,
             mirror_front: saved.mirror_front,
             focus_exposure_locked: saved.focus_exposure_locked,
+            preview_enabled: saved.preview_enabled,
+            preview_frames_received: 0,
             dim_screen: false,
             note: "Sẵn sàng kết nối iPhone.".to_string(),
             env_report,
             discovered: Vec::new(),
             snapshot: SessionSnapshot::default(),
+            preview_slot: PreviewFrameSlot::new(),
             config_path,
             controller: None,
             worker: None,
@@ -129,6 +136,7 @@ impl GuiState {
             orientation: self.orientation,
             mirror_front: self.mirror_front,
             focus_exposure_locked: self.focus_exposure_locked,
+            preview_enabled: self.preview_enabled,
         }
     }
 
@@ -243,27 +251,56 @@ impl GuiState {
 
     pub fn connect(&mut self) {
         self.disconnect();
+        self.preview_slot.clear();
+        self.preview_frames_received = 0;
 
+        let mut video_note: Option<String> = None;
         let video_sink: Box<dyn VideoSink> = if self.env_report.video_ready() {
-            match V4l2FfmpegSink::spawn(&V4l2Config::new(&self.video_device)) {
+            let cfg = if self.preview_enabled {
+                V4l2Config::new(&self.video_device).with_preview(PreviewConfig::default())
+            } else {
+                V4l2Config::new(&self.video_device)
+            };
+            let slot = self.preview_enabled.then(|| self.preview_slot.clone());
+            match V4l2FfmpegSink::spawn_with_preview(&cfg, slot) {
                 Ok(sink) => Box::new(sink),
                 Err(err) => {
-                    self.note = format!("Video sink lỗi ({err}), chạy tạm ở chế độ xem số liệu.");
+                    video_note = Some(format!(
+                        "Video sink lỗi ({err}), chạy tạm ở chế độ xem số liệu."
+                    ));
+                    Box::new(NullVideoSink)
+                }
+            }
+        } else if self.env_report.has_ffmpeg() && self.preview_enabled {
+            let cfg = V4l2Config::preview_only(PreviewConfig::default());
+            match V4l2FfmpegSink::spawn_with_preview(&cfg, Some(self.preview_slot.clone())) {
+                Ok(sink) => {
+                    video_note =
+                        Some("Chưa nạp v4l2loopback — đang chạy chế độ chỉ xem trước.".to_string());
+                    Box::new(sink)
+                }
+                Err(err) => {
+                    video_note = Some(format!(
+                        "Không mở được chế độ xem trước ({err}), chạy ở chế độ xem số liệu."
+                    ));
                     Box::new(NullVideoSink)
                 }
             }
         } else {
-            self.note = "Chưa nạp v4l2loopback/ffmpeg — chạy ở chế độ xem số liệu.".to_string();
+            video_note =
+                Some("Chưa nạp v4l2loopback/ffmpeg — chạy ở chế độ xem số liệu.".to_string());
             Box::new(NullVideoSink)
         };
 
+        let mut audio_note: Option<String> = None;
         let use_audio = self.audio_enabled && self.env_report.audio_ready();
         let audio_sink: Box<dyn AudioSink> = if use_audio {
             match PipeWireMicSink::spawn(&PipeWireMicConfig::default()) {
                 Ok(sink) => Box::new(sink),
                 Err(err) => {
-                    self.note =
-                        format!("Không tạo được micro ảo ({err}), tiếp tục không âm thanh.");
+                    audio_note = Some(format!(
+                        "Không tạo được micro ảo ({err}), tiếp tục không âm thanh."
+                    ));
                     Box::new(NullAudioSink)
                 }
             }
@@ -280,7 +317,12 @@ impl GuiState {
         self.snapshot = controller.snapshot();
         self.controller = Some(controller);
         self.worker = Some(worker);
-        self.note = format!("Đang mở phiên {}...", self.mode.label());
+        self.note = match (video_note, audio_note) {
+            (Some(v), Some(a)) => format!("{v} | {a}"),
+            (Some(v), None) => v,
+            (None, Some(a)) => a,
+            (None, None) => format!("Đang mở phiên {}...", self.mode.label()),
+        };
     }
 
     pub fn disconnect(&mut self) {
@@ -290,8 +332,72 @@ impl GuiState {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+        self.preview_slot.clear();
         self.snapshot.state = SessionState::Stopped;
         self.note = "Đã ngắt kết nối.".to_string();
+    }
+
+    pub fn toggle_preview(&mut self) {
+        self.preview_enabled = !self.preview_enabled;
+        self.persist_config();
+        if self.controller.is_some() {
+            self.connect();
+        } else {
+            let label = if self.preview_enabled {
+                "bật"
+            } else {
+                "tắt"
+            };
+            self.note = format!("Xem trước trực tiếp: {label} (sẽ áp dụng khi kết nối)");
+        }
+    }
+
+    pub fn has_pending_preview(&self) -> bool {
+        self.preview_slot.has_pending()
+    }
+
+    pub fn take_pending_preview_frame(&mut self) -> Option<PreviewFrame> {
+        let frame = self.preview_slot.take_latest()?;
+        self.preview_frames_received += 1;
+        Some(frame)
+    }
+
+    pub fn open_external_ffplay(&mut self) {
+        let device = self.video_device.trim();
+        if device.is_empty() {
+            self.note = "Chưa chọn thiết bị /dev/video* để mở ffplay.".to_string();
+            return;
+        }
+        if !self.env_report.video_ready() {
+            self.note = "Chưa sẵn sàng v4l2loopback/ffmpeg — không thể mở ffplay từ thiết bị ảo."
+                .to_string();
+            return;
+        }
+        match Command::new("ffplay")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "warning",
+                "-fflags",
+                "nobuffer",
+                "-flags",
+                "low_delay",
+                "-window_title",
+                "Icam",
+                device,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(_child) => {
+                self.note = format!("Đã mở ffplay cho {device}.");
+            }
+            Err(err) => {
+                self.note = format!("Không mở được ffplay: {err}");
+            }
+        }
     }
 
     pub fn refresh_snapshot(&mut self) {
@@ -507,6 +613,7 @@ mod tests {
         state.set_orientation(StreamOrientation::Portrait);
         state.toggle_mirror_front();
         state.toggle_focus_exposure_locked();
+        state.toggle_preview();
         state.toggle_dim_screen();
         state.request_keyframe();
 
@@ -519,11 +626,68 @@ mod tests {
         assert_eq!(state.orientation, StreamOrientation::Portrait);
         assert!(state.mirror_front);
         assert!(state.focus_exposure_locked);
+        assert!(!state.preview_enabled);
         assert!(state.dim_screen);
         assert!(state.note.contains("Keyframe"));
 
         let reloaded = load_from_path(&cfg_path).expect("phải đọc lại config đã tự lưu");
         assert_eq!(reloaded, state.to_config());
+        assert!(!reloaded.preview_enabled);
+
+        let _ = fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[test]
+    fn tracks_pending_preview_frames_and_clears_on_disconnect() {
+        let mut state = GuiState::with_config_path(None, None);
+        assert!(!state.has_pending_preview());
+        assert_eq!(state.take_pending_preview_frame(), None);
+        assert_eq!(state.preview_frames_received, 0);
+
+        state.preview_slot.update(PreviewFrame {
+            width: 2,
+            height: 1,
+            bgra: vec![42; 8],
+            sequence: 7,
+        });
+        assert!(state.has_pending_preview());
+
+        let frame = state
+            .take_pending_preview_frame()
+            .expect("phải lấy được khung preview");
+        assert_eq!(frame.sequence, 7);
+        assert_eq!(state.preview_frames_received, 1);
+        assert!(!state.has_pending_preview());
+
+        state.preview_slot.update(PreviewFrame {
+            width: 2,
+            height: 1,
+            bgra: vec![9; 8],
+            sequence: 8,
+        });
+        state.disconnect();
+        assert!(!state.has_pending_preview());
+        assert_eq!(state.take_pending_preview_frame(), None);
+        assert_eq!(state.preview_frames_received, 1);
+    }
+
+    #[test]
+    fn toggle_preview_updates_note_and_persists_when_idle() {
+        let cfg_path = temp_config_file("preview-config.json");
+        let cfg_dir = cfg_path.parent().expect("parent").to_path_buf();
+        let mut state = GuiState::with_config_path(None, Some(cfg_path.clone()));
+        assert!(state.preview_enabled);
+
+        state.toggle_preview();
+        assert!(!state.preview_enabled);
+        assert!(state.note.contains("tắt"));
+
+        let reloaded = load_from_path(&cfg_path).expect("phải đọc lại config sau khi tắt preview");
+        assert!(!reloaded.preview_enabled);
+
+        state.toggle_preview();
+        assert!(state.preview_enabled);
+        assert!(state.note.contains("bật"));
 
         let _ = fs::remove_dir_all(&cfg_dir);
     }

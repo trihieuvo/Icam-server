@@ -47,11 +47,15 @@ Nếu không mở được socket `usbmuxd` hoặc người dùng chọn `--ipro
 
 ## Thiết kế xuất Video & Audio Linux (`crates/icam-linux`)
 
-- **Video (`V4l2FfmpegSink`)**: Ghi thẳng luồng H.264/HEVC Annex-B vào stdin của tiến trình con `ffmpeg` (`-fflags nobuffer -flags low_delay -f h264 -i pipe:0 -f v4l2 -pix_fmt yuv420p <device>`). Cách này tránh xung đột phiên bản `libavcodec.so` giữa Ubuntu CI và CachyOS/Arch.
+- **Video (`V4l2FfmpegSink`)**: Ghi thẳng luồng H.264/HEVC Annex-B vào stdin của tiến trình con `ffmpeg` (`-fflags nobuffer -flags low_delay -f h264 -i pipe:0`). Hỗ trợ xuất đa đầu ra:
+  1. Webcam ảo `v4l2loopback` (`-f v4l2 -pix_fmt yuv420p <device>`).
+  2. Luồng xem trước trực tiếp BGRA cố định kích thước vào `pipe:1` (`-vf scale=W:H:force_original_aspect_ratio=decrease,pad=W:H:(ow-iw)/2:(oh-ih)/2:color=black -r FPS -f rawvideo -pix_fmt bgra pipe:1`), đọc trên luồng riêng `icam-preview-reader` vào `PreviewFrameSlot` (chỉ giữ khung mới nhất để tránh tích tụ RAM). Khi máy chưa nạp `v4l2loopback` nhưng có `ffmpeg`, có thể chạy chế độ chỉ xem trước (`V4l2Config::preview_only`).
+  Cách này tránh xung đột phiên bản `libavcodec.so` giữa Ubuntu CI và CachyOS/Arch.
 - **Audio (`PipeWireMicSink`)**: Tạo cặp `module-null-sink` (`icam_mic_sink`) và `module-remap-source` (`Icam_Microphone`) qua `pactl`, rồi đẩy RAW PCM 48kHz mono S16LE bằng `pw-cat` (fallback `pacat`). Khi dừng, `Drop` tự động đóng stream và gọi `pactl unload-module`.
 
 ## Thiết kế giao diện (`crates/icam-gui`)
 
-- Dựng bằng `gpui 0.3.0` + `gpui_platform 0.3.0` (chạy Wayland/X11 trên Linux).
+- Dựng bằng `gpui 0.3.0` + `gpui_platform 0.3.0` (chạy Wayland/X11 trên Linux) và `image 0.25` (`default-features = false`).
 - Logic trạng thái nằm ở `src/state.rs` (không import `gpui`) để dễ unit test trong CI headless.
-- View cập nhật số liệu (FPS, bitrate, gói nhận/mất, mức micro RMS/peak) bằng timer nền nhẹ 250ms đọc từ `Arc<Mutex<SessionSnapshot>>`.
+- Xem trước trực tiếp dùng `PreviewFrameSlot` xuất thẳng BGRA -> `gpui::RenderImage` (zero byte-swap), giải phóng texture cũ bằng `window.drop_image(...)` để tránh rò rỉ VRAM, kèm nút bật/tắt tiết kiệm CPU và nút mở cửa sổ `ffplay` riêng.
+- Timer nền 50ms kiểm tra khung preview mới (tối đa ~15fps) và cập nhật số liệu (FPS, bitrate, gói nhận/mất, mức micro RMS/peak) mỗi 250ms đọc từ `Arc<Mutex<SessionSnapshot>>`.

@@ -14,4 +14,7 @@ pub use doctor::{
     CheckItem, CheckStatus, EnvironmentReport, find_video_devices, format_report,
     is_v4l2loopback_loaded, probe_environment, select_default_video_device,
 };
-pub use video::{V4l2Config, V4l2FfmpegSink, VideoInputCodec, build_ffmpeg_args};
+pub use video::{
+    PreviewConfig, PreviewFrame, PreviewFrameSlot, V4l2Config, V4l2FfmpegSink, VideoInputCodec,
+    build_ffmpeg_args, read_preview_stream,
+};

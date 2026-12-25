@@ -1,15 +1,20 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    Context, FocusHandle, FontWeight, KeyDownEvent, SharedString, Window, div, prelude::*, px, rgb,
+    Context, FocusHandle, FontWeight, KeyDownEvent, ObjectFit, RenderImage, SharedString, Window,
+    div, img, prelude::*, px, rgb,
 };
+use icam_linux::{PreviewConfig, PreviewFrame};
 use icam_protocol::{AudioMode, CameraLens, StreamOrientation, VideoPreset};
+use image::{Frame, RgbaImage};
 
 use crate::state::{ConnectionMode, GuiState, audio_bar_fraction, format_bytes};
 
 const BG_CANVAS: u32 = 0x0f1115;
 const BG_SURFACE: u32 = 0x171b22;
 const BG_CONTROL: u32 = 0x212733;
+const BG_PREVIEW: u32 = 0x000000;
 const BORDER_SUBTLE: u32 = 0x2d3545;
 const TEXT_PRIMARY: u32 = 0xf1f5f9;
 const TEXT_MUTED: u32 = 0x94a3b8;
@@ -18,22 +23,37 @@ const ACCENT_GREEN_DIM: u32 = 0x14532d;
 const STATUS_WARN: u32 = 0xf59e0b;
 const STATUS_DANGER: u32 = 0xef4444;
 
+fn frame_to_render_image(frame: PreviewFrame) -> Option<Arc<RenderImage>> {
+    let rgba = RgbaImage::from_raw(frame.width, frame.height, frame.bgra)?;
+    Some(Arc::new(RenderImage::new(vec![Frame::new(rgba)])))
+}
+
 /// Cửa sổ chính của `icam-gui` dựng trên `gpui 0.3.0`.
 pub struct IcamGuiApp {
     state: GuiState,
     wifi_focus: FocusHandle,
+    current_preview: Option<Arc<RenderImage>>,
 }
 
 impl IcamGuiApp {
     pub fn new(initial_wifi_addr: Option<String>, cx: &mut Context<Self>) -> Self {
         cx.spawn(async move |this, cx| {
+            let mut tick: u8 = 0;
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(250))
+                    .timer(Duration::from_millis(50))
                     .await;
+                tick = tick.saturating_add(1);
+                let should_refresh_stats = tick >= 5;
+                if should_refresh_stats {
+                    tick = 0;
+                }
                 let updated = this.update(cx, |view, cx| {
-                    view.state.refresh_snapshot();
-                    cx.notify();
+                    let has_preview = view.state.has_pending_preview();
+                    if should_refresh_stats || has_preview {
+                        view.state.refresh_snapshot();
+                        cx.notify();
+                    }
                 });
                 if updated.is_err() {
                     break;
@@ -45,6 +65,7 @@ impl IcamGuiApp {
         Self {
             state: GuiState::new(initial_wifi_addr),
             wifi_focus: cx.focus_handle(),
+            current_preview: None,
         }
     }
 
@@ -134,11 +155,12 @@ impl IcamGuiApp {
     fn stat_card(&self, title: &'static str, value: String) -> impl IntoElement {
         div()
             .flex_1()
-            .min_w(px(130.0))
+            .min_w(px(100.0))
             .flex()
             .flex_col()
             .gap_1()
-            .p_3()
+            .px_3()
+            .py_2()
             .bg(rgb(BG_CONTROL))
             .border_1()
             .border_color(rgb(BORDER_SUBTLE))
@@ -146,7 +168,7 @@ impl IcamGuiApp {
             .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(title))
             .child(
                 div()
-                    .text_lg()
+                    .text_base()
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(TEXT_PRIMARY))
                     .child(value),
@@ -165,6 +187,54 @@ const fn toggle_colors(selected: bool) -> (u32, u32) {
 impl Render for IcamGuiApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active = self.state.is_active();
+        let preview_enabled = self.state.preview_enabled;
+
+        if !preview_enabled || !active {
+            if let Some(old) = self.current_preview.take() {
+                let _ = window.drop_image(old);
+            }
+        } else if let Some(old) = self
+            .state
+            .take_pending_preview_frame()
+            .and_then(frame_to_render_image)
+            .and_then(|new_img| self.current_preview.replace(new_img))
+        {
+            let _ = window.drop_image(old);
+        }
+
+        let preview_cfg = PreviewConfig::default();
+        let preview_frames = self.state.preview_frames_received;
+        let preview_image = self.current_preview.as_ref().map(Arc::clone);
+        let preview_dot_color = if preview_image.is_some() {
+            ACCENT_GREEN
+        } else if preview_enabled && active {
+            STATUS_WARN
+        } else {
+            TEXT_MUTED
+        };
+        let preview_status_text = if !preview_enabled {
+            "Đã tắt".to_string()
+        } else if !active {
+            "Chưa kết nối".to_string()
+        } else if preview_image.is_some() {
+            format!("{preview_frames} khung")
+        } else {
+            "Đang chờ khung hình...".to_string()
+        };
+        let preview_placeholder = if !preview_enabled {
+            "Xem trước trực tiếp đang tắt (bấm \"Bật xem trước\" để hiển thị)."
+        } else if !active {
+            "Chưa kết nối iPhone."
+        } else {
+            "Đang chờ khung hình đầu tiên từ iPhone..."
+        };
+        let preview_toggle_label = if preview_enabled {
+            "Tắt xem trước"
+        } else {
+            "Bật xem trước"
+        };
+        let (preview_bg, preview_border) = toggle_colors(preview_enabled);
+
         let video_ready = self.state.env_report.video_ready();
         let audio_ready = self.state.env_report.audio_ready();
         let usb_ready = self.state.env_report.usb_ready();
@@ -230,7 +300,7 @@ impl Render for IcamGuiApp {
         let bytes_text = format_bytes(snap.stats.total_bytes);
 
         let mic_fraction = audio_bar_fraction(snap.stats.audio_level.peak);
-        let mic_bar_width = 240.0 * mic_fraction;
+        let mic_bar_width = 220.0 * mic_fraction;
         let mic_percent = format!("{:.0}%", mic_fraction * 100.0);
 
         let mode = self.state.mode;
@@ -290,12 +360,49 @@ impl Render for IcamGuiApp {
         let (mirror_bg, mirror_border) = toggle_colors(mirror_front);
         let (dim_bg, dim_border) = toggle_colors(dim_screen);
 
+        let preview_stage = match preview_image {
+            Some(preview) => div()
+                .w_full()
+                .h(px(280.0))
+                .bg(rgb(BG_PREVIEW))
+                .border_1()
+                .border_color(rgb(BORDER_SUBTLE))
+                .rounded_md()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    img(preview)
+                        .w_full()
+                        .h(px(280.0))
+                        .object_fit(ObjectFit::Contain),
+                ),
+            None => div()
+                .w_full()
+                .h(px(280.0))
+                .bg(rgb(BG_PREVIEW))
+                .border_1()
+                .border_color(rgb(BORDER_SUBTLE))
+                .rounded_md()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(TEXT_MUTED))
+                        .child(preview_placeholder),
+                ),
+        };
+
         div()
             .size_full()
             .flex()
             .flex_col()
-            .gap_3()
-            .p_5()
+            .gap_2()
+            .p_4()
             .bg(rgb(BG_CANVAS))
             .text_color(rgb(TEXT_PRIMARY))
             .child(
@@ -355,8 +462,8 @@ impl Render for IcamGuiApp {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_3()
-                    .p_4()
+                    .gap_2()
+                    .p_3()
                     .bg(rgb(BG_SURFACE))
                     .border_1()
                     .border_color(rgb(BORDER_SUBTLE))
@@ -372,42 +479,26 @@ impl Render for IcamGuiApp {
                                 div()
                                     .flex()
                                     .flex_row()
+                                    .items_center()
                                     .gap_2()
                                     .child(
                                         div()
-                                            .id("mode-usb")
-                                            .px_3()
-                                            .py_2()
-                                            .rounded_md()
-                                            .border_1()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .cursor_pointer()
-                                            .bg(rgb(usb_bg))
-                                            .border_color(rgb(usb_border))
-                                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                                this.state.set_mode(ConnectionMode::Usb);
-                                                cx.notify();
-                                            }))
-                                            .child("USB (usbmuxd)"),
+                                            .w(px(8.0))
+                                            .h(px(8.0))
+                                            .rounded_lg()
+                                            .bg(rgb(preview_dot_color)),
                                     )
+                                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(
+                                        format!(
+                                            "Xem trước trực tiếp ({}x{})",
+                                            preview_cfg.width, preview_cfg.height
+                                        ),
+                                    ))
                                     .child(
                                         div()
-                                            .id("mode-wifi")
-                                            .px_3()
-                                            .py_2()
-                                            .rounded_md()
-                                            .border_1()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .cursor_pointer()
-                                            .bg(rgb(wifi_bg))
-                                            .border_color(rgb(wifi_border))
-                                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                                this.state.set_mode(ConnectionMode::Wifi);
-                                                cx.notify();
-                                            }))
-                                            .child("Wi-Fi LAN"),
+                                            .text_xs()
+                                            .text_color(rgb(TEXT_MUTED))
+                                            .child(preview_status_text),
                                     ),
                             )
                             .child(
@@ -417,143 +508,328 @@ impl Render for IcamGuiApp {
                                     .gap_2()
                                     .child(
                                         div()
-                                            .id("btn-scan")
+                                            .id("btn-toggle-preview")
                                             .px_3()
-                                            .py_2()
+                                            .py_1()
+                                            .rounded_md()
+                                            .border_1()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .cursor_pointer()
+                                            .bg(rgb(preview_bg))
+                                            .border_color(rgb(preview_border))
+                                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                                this.state.toggle_preview();
+                                                cx.notify();
+                                            }))
+                                            .child(preview_toggle_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-open-ffplay")
+                                            .px_3()
+                                            .py_1()
                                             .bg(rgb(BG_CONTROL))
                                             .border_1()
                                             .border_color(rgb(BORDER_SUBTLE))
                                             .rounded_md()
-                                            .text_sm()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .cursor_pointer()
                                             .on_click(cx.listener(|this, _event, _window, cx| {
-                                                this.state.scan_devices();
+                                                this.state.open_external_ffplay();
                                                 cx.notify();
                                             }))
-                                            .child("Quét thiết bị"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("btn-connect")
-                                            .px_4()
-                                            .py_2()
-                                            .bg(rgb(connect_bg))
-                                            .text_color(rgb(connect_text))
-                                            .rounded_md()
-                                            .text_sm()
-                                            .font_weight(FontWeight::BOLD)
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                                this.state.toggle_connection();
-                                                cx.notify();
-                                            }))
-                                            .child(connect_label),
+                                            .child("Mở ffplay"),
                                     ),
                             ),
                     )
+                    .child(preview_stage),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_3()
                     .child(
                         div()
+                            .flex_1()
                             .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
+                            .flex_col()
                             .gap_2()
-                            .text_xs()
-                            .child(div().text_color(rgb(TEXT_MUTED)).child("Địa chỉ Wi-Fi:"))
+                            .p_3()
+                            .bg(rgb(BG_SURFACE))
+                            .border_1()
+                            .border_color(rgb(BORDER_SUBTLE))
+                            .rounded_lg()
                             .child(
                                 div()
-                                    .id("wifi-addr-input")
-                                    .track_focus(&self.wifi_focus)
-                                    .min_w(px(230.0))
-                                    .px_3()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .id("mode-usb")
+                                                    .px_3()
+                                                    .py_1()
+                                                    .rounded_md()
+                                                    .border_1()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .cursor_pointer()
+                                                    .bg(rgb(usb_bg))
+                                                    .border_color(rgb(usb_border))
+                                                    .on_click(cx.listener(
+                                                        |this, _event, _window, cx| {
+                                                            this.state
+                                                                .set_mode(ConnectionMode::Usb);
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child("USB (usbmuxd)"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("mode-wifi")
+                                                    .px_3()
+                                                    .py_1()
+                                                    .rounded_md()
+                                                    .border_1()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .cursor_pointer()
+                                                    .bg(rgb(wifi_bg))
+                                                    .border_color(rgb(wifi_border))
+                                                    .on_click(cx.listener(
+                                                        |this, _event, _window, cx| {
+                                                            this.state
+                                                                .set_mode(ConnectionMode::Wifi);
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child("Wi-Fi LAN"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .id("btn-scan")
+                                                    .px_3()
+                                                    .py_1()
+                                                    .bg(rgb(BG_CONTROL))
+                                                    .border_1()
+                                                    .border_color(rgb(BORDER_SUBTLE))
+                                                    .rounded_md()
+                                                    .text_xs()
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(
+                                                        |this, _event, _window, cx| {
+                                                            this.state.scan_devices();
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child("Quét thiết bị"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("btn-connect")
+                                                    .px_3()
+                                                    .py_1()
+                                                    .bg(rgb(connect_bg))
+                                                    .text_color(rgb(connect_text))
+                                                    .rounded_md()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(
+                                                        |this, _event, _window, cx| {
+                                                            this.state.toggle_connection();
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child(connect_label),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_xs()
+                                    .child(
+                                        div().text_color(rgb(TEXT_MUTED)).child("Địa chỉ Wi-Fi:"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("wifi-addr-input")
+                                            .track_focus(&self.wifi_focus)
+                                            .min_w(px(210.0))
+                                            .px_3()
+                                            .py_1()
+                                            .bg(rgb(BG_CONTROL))
+                                            .border_1()
+                                            .border_color(rgb(wifi_border_color))
+                                            .rounded_md()
+                                            .text_color(rgb(wifi_text_color))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _ev, window, cx| {
+                                                window.focus(&this.wifi_focus, cx);
+                                                cx.notify();
+                                            }))
+                                            .on_key_down(cx.listener(Self::on_wifi_key_down))
+                                            .child(wifi_display),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child("Đích:")
+                                    .child(
+                                        div()
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(endpoint_label),
+                                    )
+                                    .child("| Ctrl+V dán | Ctrl+U xóa | Enter kết nối"),
+                            )
+                            .children((!video_devices.is_empty()).then(|| {
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(TEXT_MUTED))
+                                            .child("Thiết bị video:"),
+                                    )
+                                    .children(video_devices.into_iter().map(|dev| {
+                                        let (bg, border) = toggle_colors(dev == video_dev_text);
+                                        let dev_click = dev.clone();
+                                        div()
+                                            .id(SharedString::from(format!("video-dev-{dev}")))
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_md()
+                                            .border_1()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .cursor_pointer()
+                                            .bg(rgb(bg))
+                                            .border_color(rgb(border))
+                                            .on_click(cx.listener(
+                                                move |this, _event, _window, cx| {
+                                                    this.state.set_video_device(dev_click.clone());
+                                                    cx.notify();
+                                                },
+                                            ))
+                                            .child(dev)
+                                    }))
+                            }))
+                            .children(discovered_rows.into_iter().map(|(idx, text)| {
+                                div()
+                                    .id(SharedString::from(format!("discovered-{idx}")))
+                                    .px_2()
                                     .py_1()
                                     .bg(rgb(BG_CONTROL))
                                     .border_1()
-                                    .border_color(rgb(wifi_border_color))
-                                    .rounded_md()
-                                    .text_color(rgb(wifi_text_color))
+                                    .border_color(rgb(BORDER_SUBTLE))
+                                    .rounded_sm()
+                                    .text_xs()
                                     .cursor_pointer()
-                                    .on_click(cx.listener(|this, _ev, window, cx| {
-                                        window.focus(&this.wifi_focus, cx);
+                                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                                        this.state.select_discovered(idx);
                                         cx.notify();
                                     }))
-                                    .on_key_down(cx.listener(Self::on_wifi_key_down))
-                                    .child(wifi_display),
-                            )
-                            .child(
-                                div()
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .child("Ctrl+V dán | Ctrl+U xóa | Enter kết nối"),
-                            ),
+                                    .child(text)
+                            })),
                     )
                     .child(
                         div()
+                            .flex_1()
                             .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
+                            .flex_col()
                             .gap_2()
-                            .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
-                            .child("Đích hiện tại:")
-                            .child(
-                                div()
-                                    .text_color(rgb(TEXT_PRIMARY))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(endpoint_label),
-                            ),
-                    )
-                    .children((!video_devices.is_empty()).then(|| {
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .child("Thiết bị video:"),
-                            )
-                            .children(video_devices.into_iter().map(|dev| {
-                                let (bg, border) = toggle_colors(dev == video_dev_text);
-                                let dev_click = dev.clone();
-                                div()
-                                    .id(SharedString::from(format!("video-dev-{dev}")))
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .border_1()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .cursor_pointer()
-                                    .bg(rgb(bg))
-                                    .border_color(rgb(border))
-                                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                                        this.state.set_video_device(dev_click.clone());
-                                        cx.notify();
-                                    }))
-                                    .child(dev)
-                            }))
-                    }))
-                    .children(discovered_rows.into_iter().map(|(idx, text)| {
-                        div()
-                            .id(SharedString::from(format!("discovered-{idx}")))
-                            .px_3()
-                            .py_1()
-                            .bg(rgb(BG_CONTROL))
+                            .p_3()
+                            .bg(rgb(BG_SURFACE))
                             .border_1()
                             .border_color(rgb(BORDER_SUBTLE))
-                            .rounded_sm()
-                            .text_xs()
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                this.state.select_discovered(idx);
-                                cx.notify();
-                            }))
-                            .child(text)
-                    })),
+                            .rounded_lg()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap_2()
+                                    .child(self.stat_card("FPS", fps_text))
+                                    .child(self.stat_card("Bitrate", bitrate_text)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap_2()
+                                    .child(self.stat_card("Gói nhận / Rớt", packets_text))
+                                    .child(self.stat_card("Tổng dữ liệu", bytes_text)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(TEXT_MUTED))
+                                            .child("Mức micro:"),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(220.0))
+                                            .h(px(10.0))
+                                            .bg(rgb(BG_CONTROL))
+                                            .border_1()
+                                            .border_color(rgb(BORDER_SUBTLE))
+                                            .rounded_sm()
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .w(px(mic_bar_width))
+                                                    .h(px(10.0))
+                                                    .bg(rgb(ACCENT_GREEN)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .child(mic_percent),
+                                    ),
+                            ),
+                    ),
             )
             .children(
                 remote_info.map(|(device_name, app_version, battery, thermal, dropped)| {
@@ -563,8 +839,8 @@ impl Render for IcamGuiApp {
                         .flex_wrap()
                         .items_center()
                         .gap_4()
-                        .px_4()
-                        .py_3()
+                        .px_3()
+                        .py_2()
                         .bg(rgb(BG_SURFACE))
                         .border_1()
                         .border_color(rgb(ACCENT_GREEN))
@@ -597,66 +873,8 @@ impl Render for IcamGuiApp {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_3()
-                    .p_4()
-                    .bg(rgb(BG_SURFACE))
-                    .border_1()
-                    .border_color(rgb(BORDER_SUBTLE))
-                    .rounded_lg()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap_3()
-                            .child(self.stat_card("FPS", fps_text))
-                            .child(self.stat_card("Bitrate", bitrate_text))
-                            .child(self.stat_card("Gói nhận / Rớt", packets_text))
-                            .child(self.stat_card("Tổng dữ liệu", bytes_text)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .child("Mức micro:"),
-                            )
-                            .child(
-                                div()
-                                    .w(px(240.0))
-                                    .h(px(10.0))
-                                    .bg(rgb(BG_CONTROL))
-                                    .border_1()
-                                    .border_color(rgb(BORDER_SUBTLE))
-                                    .rounded_sm()
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .w(px(mic_bar_width))
-                                            .h(px(10.0))
-                                            .bg(rgb(ACCENT_GREEN)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(TEXT_PRIMARY))
-                                    .child(mic_percent),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .p_4()
+                    .gap_2()
+                    .p_3()
                     .bg(rgb(BG_SURFACE))
                     .border_1()
                     .border_color(rgb(BORDER_SUBTLE))
@@ -787,7 +1005,7 @@ impl Render for IcamGuiApp {
                                 div()
                                     .id("btn-audio")
                                     .px_3()
-                                    .py_2()
+                                    .py_1()
                                     .rounded_md()
                                     .border_1()
                                     .text_xs()
@@ -809,7 +1027,7 @@ impl Render for IcamGuiApp {
                                 div()
                                     .id("btn-aeaf")
                                     .px_3()
-                                    .py_2()
+                                    .py_1()
                                     .rounded_md()
                                     .border_1()
                                     .text_xs()
@@ -831,7 +1049,7 @@ impl Render for IcamGuiApp {
                                 div()
                                     .id("btn-mirror")
                                     .px_3()
-                                    .py_2()
+                                    .py_1()
                                     .rounded_md()
                                     .border_1()
                                     .text_xs()
@@ -853,7 +1071,7 @@ impl Render for IcamGuiApp {
                                 div()
                                     .id("btn-dim")
                                     .px_3()
-                                    .py_2()
+                                    .py_1()
                                     .rounded_md()
                                     .border_1()
                                     .text_xs()
@@ -875,7 +1093,7 @@ impl Render for IcamGuiApp {
                                 div()
                                     .id("btn-keyframe")
                                     .px_3()
-                                    .py_2()
+                                    .py_1()
                                     .bg(rgb(BG_CONTROL))
                                     .border_1()
                                     .border_color(rgb(BORDER_SUBTLE))
