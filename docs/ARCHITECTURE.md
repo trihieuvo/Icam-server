@@ -1,0 +1,57 @@
+# Kiến trúc `Icam-server`
+
+## Tổng quan luồng dữ liệu
+
+```text
++-----------------------------------+       USB (usbmuxd) / Wi-Fi TCP       +-------------------------------------+
+|            iPhone (Icam)          |  ==================================>  |            Icam-server              |
+|                                   |         Cổng mặc định: 54321          |                                     |
+|  VideoToolbox H.264 Annex-B       |  ---[ Header 24B + NAL payload ]--->  |  icam-core::StreamSession           |
+|  Audio PCM 48kHz mono S16LE       |  ---[ Header 24B + PCM payload ]--->  |   ├── VideoSink -> ffmpeg -> v4l2   |
+|  Control JSON UTF-8               |  <--[ Header 24B + JSON payload ]-->  |   ├── AudioSink -> pw-cat -> PipeWire|
+|  Heartbeat                        |  <--[ Header 24B, empty payload ]-->  |   └── StatsTracker -> CLI / GPUI    |
++-----------------------------------+                                       +-------------------------------------+
+```
+
+## Giao thức khung v1 (`crates/icam-protocol`)
+
+Header cố định **24 byte**, thứ tự byte **big-endian**:
+
+| Offset | Kích thước | Trường | Giá trị / Ý nghĩa |
+|---:|---:|---|---|
+| 0 | 4 | `magic` | `ICAM` (`0x49 0x43 0x41 0x4D`) |
+| 4 | 1 | `version` | `1` |
+| 5 | 1 | `kind` | `1`=Video, `2`=Audio, `3`=Control, `4`=Heartbeat |
+| 6 | 1 | `codec` | `0`=None, `1`=H264AnnexB, `2`=HevcAnnexB, `16`=PcmS16Le, `17`=Opus, `32`=JsonUtf8 |
+| 7 | 1 | `flags` | `0x01`=KEYFRAME, `0x02`=CONFIG, `0x04`=EOS |
+| 8 | 4 | `sequence` | Số thứ tự gói tăng dần |
+| 12 | 8 | `pts_us` | Timestamp micro-giây |
+| 20 | 4 | `payload_len` | Độ dài payload (tối đa 16 MiB) |
+
+Vector chuẩn kiểm thử chéo giữa Swift và Rust:
+
+```text
+49 43 41 4D 01 01 01 03 00 00 00 2A 00 00 00 00 00 0F 42 40 00 00 04 00
+```
+
+## Giao thức USB `usbmuxd` (`crates/icam-core`)
+
+Thay vì phụ thuộc bắt buộc vào `iproxy`, `icam-core` nói chuyện trực tiếp với socket `/var/run/usbmuxd`:
+
+1. Gửi binary header 16 byte (little-endian: `length`, `version = 1`, `message = 8`, `tag`) kèm XML plist `ListDevices`.
+2. Đọc danh sách thiết bị (`DeviceID`, `SerialNumber`, `ConnectionType`).
+3. Gửi XML plist `Connect` với `DeviceID` và `PortNumber` ở network byte order (`54321` -> `12756`, tức `0x31D4`).
+4. Khi `Result.Number == 0`, cùng `UnixStream` đó trở thành luồng TCP thô tới app Icam trên iPhone.
+
+Nếu không mở được socket `usbmuxd` hoặc người dùng chọn `--iproxy`, server có thể kết nối dự phòng tới `127.0.0.1:54321`.
+
+## Thiết kế xuất Video & Audio Linux (`crates/icam-linux`)
+
+- **Video (`V4l2FfmpegSink`)**: Ghi thẳng luồng H.264/HEVC Annex-B vào stdin của tiến trình con `ffmpeg` (`-fflags nobuffer -flags low_delay -f h264 -i pipe:0 -f v4l2 -pix_fmt yuv420p <device>`). Cách này tránh xung đột phiên bản `libavcodec.so` giữa Ubuntu CI và CachyOS/Arch.
+- **Audio (`PipeWireMicSink`)**: Tạo cặp `module-null-sink` (`icam_mic_sink`) và `module-remap-source` (`Icam_Microphone`) qua `pactl`, rồi đẩy RAW PCM 48kHz mono S16LE bằng `pw-cat` (fallback `pacat`). Khi dừng, `Drop` tự động đóng stream và gọi `pactl unload-module`.
+
+## Thiết kế giao diện (`crates/icam-gui`)
+
+- Dựng bằng `gpui 0.3.0` + `gpui_platform 0.3.0` (chạy Wayland/X11 trên Linux).
+- Logic trạng thái nằm ở `src/state.rs` (không import `gpui`) để dễ unit test trong CI headless.
+- View cập nhật số liệu (FPS, bitrate, gói nhận/mất, mức micro RMS/peak) bằng timer nền nhẹ 250ms đọc từ `Arc<Mutex<SessionSnapshot>>`.
