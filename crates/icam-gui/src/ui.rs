@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use gpui::{Context, SharedString, Window, div, prelude::*, px, rgb};
+use gpui::{Context, FontWeight, SharedString, Window, div, prelude::*, px, rgb};
 use icam_protocol::{CameraLens, VideoPreset};
 
 use crate::state::{ConnectionMode, GuiState, audio_bar_fraction, format_bytes};
@@ -64,7 +64,7 @@ impl IcamGuiApp {
             .child(div().text_color(rgb(TEXT_MUTED)).child(label))
             .child(
                 div()
-                    .font_semibold()
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(TEXT_PRIMARY))
                     .child(value),
             )
@@ -86,7 +86,7 @@ impl IcamGuiApp {
             .child(
                 div()
                     .text_lg()
-                    .font_bold()
+                    .font_weight(FontWeight::BOLD)
                     .text_color(rgb(TEXT_PRIMARY))
                     .child(value),
             )
@@ -178,7 +178,12 @@ impl Render for IcamGuiApp {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(div().text_xl().font_bold().child("Icam Server"))
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("Icam Server"),
+                            )
                             .child(
                                 div()
                                     .text_xs()
@@ -244,7 +249,7 @@ impl Render for IcamGuiApp {
                                             .rounded_md()
                                             .border_1()
                                             .text_sm()
-                                            .font_semibold()
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .cursor_pointer()
                                             .bg(rgb(if mode == ConnectionMode::Usb {
                                                 ACCENT_GREEN_DIM
@@ -270,7 +275,7 @@ impl Render for IcamGuiApp {
                                             .rounded_md()
                                             .border_1()
                                             .text_sm()
-                                            .font_semibold()
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .cursor_pointer()
                                             .bg(rgb(if mode == ConnectionMode::Wifi {
                                                 ACCENT_GREEN_DIM
@@ -320,7 +325,7 @@ impl Render for IcamGuiApp {
                                             .text_color(rgb(connect_text))
                                             .rounded_md()
                                             .text_sm()
-                                            .font_bold()
+                                            .font_weight(FontWeight::BOLD)
                                             .cursor_pointer()
                                             .on_click(cx.listener(|this, _event, _window, cx| {
                                                 this.state.toggle_connection();
@@ -342,7 +347,7 @@ impl Render for IcamGuiApp {
                             .child(
                                 div()
                                     .text_color(rgb(TEXT_PRIMARY))
-                                    .font_semibold()
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .child(endpoint_label),
                             ),
                     )
@@ -416,7 +421,7 @@ impl Render for IcamGuiApp {
                             .child(
                                 div()
                                     .text_xs()
-                                    .font_semibold()
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(TEXT_PRIMARY))
                                     .child(mic_percent),
                             ),
@@ -454,7 +459,7 @@ impl Render for IcamGuiApp {
                                     .rounded_md()
                                     .border_1()
                                     .text_xs()
-                                    .font_semibold()
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .cursor_pointer()
                                     .bg(rgb(if selected {
                                         ACCENT_GREEN_DIM
@@ -495,7 +500,7 @@ impl Render for IcamGuiApp {
                                     .rounded_md()
                                     .border_1()
                                     .text_xs()
-                                    .font_semibold()
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .cursor_pointer()
                                     .bg(rgb(if selected {
                                         ACCENT_GREEN_DIM
@@ -528,7 +533,7 @@ impl Render for IcamGuiApp {
                                     .rounded_md()
                                     .border_1()
                                     .text_xs()
-                                    .font_semibold()
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .cursor_pointer()
                                     .bg(rgb(if audio_enabled {
                                         ACCENT_GREEN_DIM
@@ -558,7 +563,7 @@ impl Render for IcamGuiApp {
                                     .rounded_md()
                                     .border_1()
                                     .text_xs()
-                                    .font_semibold()
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .cursor_pointer()
                                     .bg(rgb(if dim_screen {
                                         ACCENT_GREEN_DIM
@@ -590,7 +595,7 @@ impl Render for IcamGuiApp {
                                     .border_color(rgb(BORDER_SUBTLE))
                                     .rounded_md()
                                     .text_xs()
-                                    .font_semibold()
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.state.request_keyframe();
