@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::state::ConnectionMode;
 
+const fn default_true() -> bool {
+    true
+}
+
 /// Cấu hình người dùng của `icam-gui`, lưu tại `$XDG_CONFIG_HOME/icam/config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -21,6 +25,8 @@ pub struct AppConfig {
     pub orientation: StreamOrientation,
     pub mirror_front: bool,
     pub focus_exposure_locked: bool,
+    #[serde(default = "default_true")]
+    pub preview_enabled: bool,
 }
 
 impl Default for AppConfig {
@@ -36,6 +42,7 @@ impl Default for AppConfig {
             orientation: StreamOrientation::LandscapeRight,
             mirror_front: false,
             focus_exposure_locked: false,
+            preview_enabled: true,
         }
     }
 }
@@ -101,6 +108,7 @@ mod tests {
             orientation: StreamOrientation::Portrait,
             mirror_front: true,
             focus_exposure_locked: true,
+            preview_enabled: false,
         };
 
         save_to_path(&path, &cfg).expect("phải lưu được file cấu hình tạm");
@@ -128,6 +136,7 @@ mod tests {
         assert!(loaded.audio_enabled);
         assert!(!loaded.mirror_front);
         assert!(!loaded.focus_exposure_locked);
+        assert!(loaded.preview_enabled);
 
         let _ = fs::remove_dir_all(&dir);
     }

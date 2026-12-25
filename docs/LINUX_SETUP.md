@@ -72,6 +72,13 @@ chmod +x icam-server icam-gui
 ./icam-gui 192.168.1.50:54321
 ```
 
+### Xem trước trực tiếp trong `icam-gui`
+
+- `icam-gui` tích hợp sẵn khung **Xem trước trực tiếp (640x360 @ 15fps)** ngay phía trên cửa sổ.
+- Nếu máy **chưa nạp `v4l2loopback`** nhưng đã cài `ffmpeg`, ứng dụng vẫn tự chuyển sang chế độ **chỉ xem trước** (không cần `/dev/video*`).
+- Bấm **Tắt xem trước** / **Bật xem trước** để bật/tắt luồng preview (tiết kiệm CPU; trạng thái được tự lưu trong cấu hình). Nếu đang kết nối, ứng dụng tự mở lại pipeline video để áp dụng ngay.
+- Bấm **Mở ffplay** để mở cửa sổ xem riêng từ thiết bị `/dev/video*` khi cần phóng to (yêu cầu `v4l2loopback` và `ffmpeg` đã sẵn sàng).
+
 ### Phím tắt nhập địa chỉ Wi-Fi trong `icam-gui`
 
 Click vào ô **Địa chỉ Wi-Fi** (viền chuyển xanh lá kèm con trỏ `|`):
@@ -82,7 +89,7 @@ Click vào ô **Địa chỉ Wi-Fi** (viền chuyển xanh lá kèm con trỏ `|
 - `Ctrl+U`: xóa nhanh toàn bộ ô nhập.
 - `Enter`: chuyển sang chế độ Wi-Fi LAN và kết nối ngay.
 
-Cấu hình (chế độ kết nối, địa chỉ Wi-Fi, `/dev/video*`, ống kính, chất lượng, chế độ micro, hướng xoay, lật gương camera trước, khóa AE/AF) được tự động lưu tại `$XDG_CONFIG_HOME/icam/config.json` (mặc định `~/.config/icam/config.json`).
+Cấu hình (chế độ kết nối, địa chỉ Wi-Fi, `/dev/video*`, ống kính, chất lượng, chế độ micro, hướng xoay, lật gương camera trước, khóa AE/AF, bật/tắt xem trước) được tự động lưu tại `$XDG_CONFIG_HOME/icam/config.json` (mặc định `~/.config/icam/config.json`).
 
 ## 5. Cài đặt vào desktop (`.desktop`) và chạy nền (`systemd --user`)
 

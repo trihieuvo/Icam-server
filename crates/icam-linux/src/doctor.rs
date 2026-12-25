@@ -49,6 +49,10 @@ pub struct EnvironmentReport {
 }
 
 impl EnvironmentReport {
+    pub fn has_ffmpeg(&self) -> bool {
+        self.ffmpeg_available
+    }
+
     pub fn video_ready(&self) -> bool {
         self.v4l2loopback_loaded && !self.video_devices.is_empty() && self.ffmpeg_available
     }
