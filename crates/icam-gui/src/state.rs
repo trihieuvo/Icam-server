@@ -78,6 +78,16 @@ pub struct GuiState {
     ffplay_child: Option<Child>,
 }
 
+/// Ghi chú trạng thái: nếu chưa nạp `v4l2loopback` thì chỉ cách sửa thay cho `ok_note`.
+fn environment_note(report: &EnvironmentReport, ok_note: &str) -> String {
+    if report.v4l2loopback_loaded {
+        ok_note.to_string()
+    } else {
+        "Video thiếu: chưa nạp v4l2loopback. Chạy 'sudo modprobe v4l2loopback' theo docs/LINUX_SETUP.md mục 2, rồi bấm Kiểm tra lại."
+            .to_string()
+    }
+}
+
 impl GuiState {
     pub fn new(initial_wifi_addr: Option<String>) -> Self {
         Self::with_config_path(initial_wifi_addr, default_config_path())
@@ -124,7 +134,7 @@ impl GuiState {
             preview_enabled: saved.preview_enabled,
             preview_frames_received: 0,
             dim_screen: false,
-            note: "Sẵn sàng kết nối iPhone.".to_string(),
+            note: environment_note(&env_report, "Sẵn sàng kết nối iPhone."),
             env_report,
             discovered: Vec::new(),
             snapshot: SessionSnapshot::default(),
@@ -180,7 +190,7 @@ impl GuiState {
             self.video_device = default_dev;
             self.persist_config();
         }
-        self.note = "Đã cập nhật trạng thái môi trường Linux.".to_string();
+        self.note = environment_note(&self.env_report, "Đã cập nhật trạng thái môi trường Linux.");
     }
 
     pub fn scan_devices(&mut self) {
