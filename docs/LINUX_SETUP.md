@@ -32,9 +32,12 @@ ls -la /dev/video*
 Muốn tự nạp mỗi lần khởi động máy:
 
 ```bash
-echo "v4l2loopback" | sudo tee /etc/modules-load.d/icam-v4l2.conf
-echo 'options v4l2loopback devices=1 video_nr=2 card_label="Icam Camera" exclusive_caps=1' | sudo tee /etc/modprobe.d/icam-v4l2.conf
+# Chạy trong thư mục repo hoặc thư mục đã giải nén release
+sudo install -m644 packaging/icam-v4l2loopback.modules-load.conf /etc/modules-load.d/icam-v4l2loopback.conf
+sudo install -m644 packaging/icam-v4l2loopback.modprobe.conf /etc/modprobe.d/icam-v4l2loopback.conf
 ```
+
+Nếu bỏ qua bước này, sau khi khởi động lại máy `icam-gui` sẽ báo **Video: Thiếu** và không ứng dụng nào thấy camera.
 
 ## 3. Tải bản build từ GitHub Actions
 
@@ -118,6 +121,7 @@ systemctl --user status icam-server.service
 
 ## 6. Khắc phục sự cố nhanh
 
+- **`icam-gui` báo "Video: Thiếu":** module `v4l2loopback` chưa được nạp (thường gặp sau khi khởi động lại). Làm theo [mục 2](#2-nạp-camera-ảo-v4l2loopback), rồi bấm **Kiểm tra lại** và kết nối lại.
 - **`/var/run/usbmuxd` không tồn tại:** chạy `sudo systemctl start usbmuxd`, rút/cắm lại cáp Lightning/USB-C và bấm **Trust** trên iPhone.
 - **Không thấy camera ảo trong trình duyệt/OBS:** thêm `exclusive_caps=1` khi `modprobe v4l2loopback`.
 - **Không thấy micro `Icam_Microphone`:** kiểm tra `pactl info` và `pw-cli info 0`; chắc chắn `pipewire-pulse` đang chạy.

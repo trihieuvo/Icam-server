@@ -11,7 +11,7 @@ Máy chủ Linux và ứng dụng giao diện **GPUI (`0.3.0`)** cho **Icam** �
 | `crates/icam-linux` | `probe_environment()` (`doctor`), xuất video H.264 qua `ffmpeg` -> `v4l2loopback` và/hoặc luồng xem trước BGRA (`pipe:1`), xuất micro RAW PCM 48kHz mono qua `PipeWire` / `pactl` |
 | `crates/icam-cli` | CLI `icam-server` (`doctor`, `discover`, `connect`, `version`) |
 | `crates/icam-gui` | App desktop `icam-gui` dựng bằng Rust + `gpui 0.3.0` + `gpui_platform 0.3.0` (xem trước trực tiếp 640x360 @ 15fps kể cả khi chưa nạp `v4l2loopback`, nút bật/tắt tiết kiệm CPU, nút mở `ffplay`, nhập IP trực tiếp, tự lưu cấu hình XDG JSON, đầy đủ điều khiển camera/micro) |
-| `packaging/` | File desktop entry (`icam-gui.desktop`) và dịch vụ `systemd --user` mẫu (`icam-server.service`) |
+| `packaging/` | File desktop entry (`icam-gui.desktop`), dịch vụ `systemd --user` mẫu (`icam-server.service`) và cấu hình tự nạp `v4l2loopback` khi khởi động (`icam-v4l2loopback.*.conf`) |
 
 ## Sử dụng nhanh
 
