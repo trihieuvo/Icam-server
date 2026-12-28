@@ -60,7 +60,7 @@ fn loopback_session_exchanges_media_status_and_controls() {
     ];
     let audio_chunks = vec![build_pcm_chunk(8_192, 64), build_pcm_chunk(12_288, 64)];
 
-    let expected_commands = vec![
+    let later_commands = vec![
         ControlMessage::set_lens(CameraLens::Telephoto),
         ControlMessage::set_video_preset(VideoPreset::P1080_60),
         ControlMessage::set_audio(true, AudioMode::VoiceChat),
@@ -70,7 +70,7 @@ fn loopback_session_exchanges_media_status_and_controls() {
 
     let server_video = video_frames.clone();
     let server_audio = audio_chunks.clone();
-    let expected_count = expected_commands.len();
+    let expected_count = later_commands.len() + 2;
 
     let server_handle = thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("chấp nhận kết nối loopback");
@@ -172,6 +172,13 @@ fn loopback_session_exchanges_media_status_and_controls() {
     config.auto_reconnect = false;
     config.reconnect_delay = Duration::from_millis(50);
 
+    let initial = vec![
+        ControlMessage::set_audio(false, AudioMode::VoiceChat),
+        ControlMessage::set_lens(CameraLens::UltraWide),
+    ];
+    config.initial_controls = initial.clone();
+    let expected_commands: Vec<_> = initial.into_iter().chain(later_commands.clone()).collect();
+
     let (controller, session_handle) = StreamSession::start(
         config,
         Box::new(MockVideoSink {
@@ -227,7 +234,7 @@ fn loopback_session_exchanges_media_status_and_controls() {
     );
     assert!(ready_snapshot.last_status.is_some());
 
-    for cmd in &expected_commands {
+    for cmd in &later_commands {
         controller
             .send_control(cmd.clone())
             .expect("gửi lệnh điều khiển tới mock iPhone");
@@ -236,12 +243,12 @@ fn loopback_session_exchanges_media_status_and_controls() {
     let (received_commands, _kept_stream) = server_handle.join().expect("mock server thread join");
     assert_eq!(received_commands, expected_commands);
 
-    assert_eq!(*recorded_video.lock().expect("lock video"), video_frames);
-    assert_eq!(*recorded_audio.lock().expect("lock audio"), audio_chunks);
-
     let stop_start = Instant::now();
     controller.stop();
     session_handle.join().expect("session thread join");
+    // Dừng phiên thì hai luồng phát/ghi xả hết phần còn lại.
+    assert_eq!(*recorded_video.lock().expect("lock video"), video_frames);
+    assert_eq!(*recorded_audio.lock().expect("lock audio"), audio_chunks);
     assert!(
         stop_start.elapsed() < Duration::from_secs(2),
         "dừng phiên mất quá lâu"

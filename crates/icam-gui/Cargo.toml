@@ -13,11 +13,9 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
-gpui.workspace = true
-gpui_platform.workspace = true
+iced.workspace = true
 icam-core.workspace = true
 icam-linux.workspace = true
 icam-protocol.workspace = true
-image.workspace = true
 serde.workspace = true
 serde_json.workspace = true

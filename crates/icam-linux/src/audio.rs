@@ -15,8 +15,8 @@ pub const DEFAULT_MIC_SOURCE_NAME: &str = "Icam_Microphone";
 /// Nhãn mô tả micro ảo mặc định.
 pub const DEFAULT_MIC_DESCRIPTION: &str = "Icam_Microphone";
 
-/// Phần trăm khuếch đại micro mặc định (`150%` = `1.5x`, khoảng `+3.5 dB` có soft-limiter).
-pub const DEFAULT_AUDIO_GAIN_PERCENT: u16 = 150;
+/// Phần trăm khuếch đại micro mặc định (`100%` = `1x`: app iOS tự cân âm lượng giọng nói).
+pub const DEFAULT_AUDIO_GAIN_PERCENT: u16 = 100;
 
 /// Các mức khuếch đại micro gợi ý trên giao diện.
 pub const AUDIO_GAIN_PRESETS: [u16; 4] = [100, 150, 200, 300];
@@ -85,7 +85,7 @@ pub fn apply_pcm_gain_s16le(input: &[u8], gain: f32, out: &mut Vec<u8>) {
     out.reserve(input.len());
     let headroom = 1.0 - SOFT_LIMITER_KNEE;
 
-    for pair in input.chunks_exact(2) {
+    for pair in input.as_chunks::<2>().0 {
         let sample = i16::from_le_bytes([pair[0], pair[1]]);
         let normalized = f32::from(sample) / 32_768.0;
         let amplified = normalized * effective_gain;
@@ -401,6 +401,22 @@ impl LazyPipeWireMicSink {
     }
 }
 
+impl LazyPipeWireMicSink {
+    /// Chưa tạo micro ảo; sẽ tạo (và báo lỗi nếu có) khi gói tiếng đầu tiên tới.
+    pub fn deferred(
+        config: PipeWireMicConfig,
+        gain: AudioGainControl,
+        enabled: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            config,
+            gain,
+            enabled,
+            inner: None,
+        }
+    }
+}
+
 impl AudioSink for LazyPipeWireMicSink {
     fn write_pcm(&mut self, header: &PacketHeader, payload: &[u8]) -> Result<(), String> {
         if !self.enabled.load(Ordering::Relaxed) {
@@ -609,7 +625,9 @@ not_a_num\tmodule-null-sink\tsink_name=icam_mic_sink
         let mut boosted = Vec::new();
         apply_pcm_gain_s16le(&input, 2.0, &mut boosted);
         let samples: Vec<i16> = boosted
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|b| i16::from_le_bytes([b[0], b[1]]))
             .collect();
         assert_eq!(samples[0], 0);

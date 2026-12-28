@@ -37,11 +37,11 @@ sudo install -m644 packaging/icam-v4l2loopback.modules-load.conf /etc/modules-lo
 sudo install -m644 packaging/icam-v4l2loopback.modprobe.conf /etc/modprobe.d/icam-v4l2loopback.conf
 ```
 
-Nếu bỏ qua bước này, sau khi khởi động lại máy `icam-gui` sẽ báo **Video: Thiếu** và không ứng dụng nào thấy camera.
+Nếu bỏ qua bước này, sau khi khởi động lại máy `icam-gui` sẽ báo **Chưa có camera ảo** và không ứng dụng nào thấy camera.
 
 ## 3. Tải bản build từ GitHub Actions
 
-Không cần biên dịch `gpui` trên máy cấu hình yếu:
+Không cần biên dịch trên máy cấu hình yếu:
 
 1. Mở tab **Actions** trên GitHub của repo `Icam-server`.
 2. Chọn lần chạy CI xanh mới nhất.
@@ -69,7 +69,7 @@ chmod +x icam-server icam-gui
 # Chạy CLI qua Wi-Fi (thay bằng IP hiện trên app Icam ở iPhone)
 ./icam-server connect --wifi 192.168.1.50:54321 --video-dev /dev/video2
 
-# Mở giao diện GPUI (tùy chọn truyền sẵn IP Wi-Fi qua tham số hoặc ICAM_WIFI_ADDR)
+# Mở giao diện (tùy chọn truyền sẵn IP Wi-Fi qua tham số hoặc ICAM_WIFI_ADDR)
 ./icam-gui
 # hoặc:
 ./icam-gui 192.168.1.50:54321
@@ -77,20 +77,17 @@ chmod +x icam-server icam-gui
 
 ### Xem trước trực tiếp trong `icam-gui`
 
-- `icam-gui` tích hợp sẵn khung **Xem trước trực tiếp (640x360 @ 15fps)** ngay phía trên cửa sổ.
-- Nếu máy **chưa nạp `v4l2loopback`** nhưng đã cài `ffmpeg`, ứng dụng vẫn tự chuyển sang chế độ **chỉ xem trước** (không cần `/dev/video*`).
-- Bấm **Tắt xem trước** / **Bật xem trước** để bật/tắt luồng preview (tiết kiệm CPU; trạng thái được tự lưu trong cấu hình). Nếu đang kết nối, ứng dụng tự mở lại pipeline video để áp dụng ngay.
-- Bấm **Mở ffplay** để mở cửa sổ xem riêng từ thiết bị `/dev/video*` khi cần phóng to (yêu cầu `v4l2loopback` và `ffmpeg` đã sẵn sàng).
+- Khung xem trước chiếm phần lớn cửa sổ. Nguồn hình là 640x360 @ 15fps.
+- Chưa nạp `v4l2loopback` nhưng có `ffmpeg` thì vẫn xem trước được.
+- Nút dưới khung hình cho phép bật/tắt micro, ẩn/hiện xem trước (đỡ tốn CPU) và mở cửa sổ `ffplay` riêng (cần camera ảo).
 
-### Phím tắt nhập địa chỉ Wi-Fi trong `icam-gui`
+### Nhập địa chỉ Wi-Fi
 
-Click vào ô **Địa chỉ Wi-Fi** (viền chuyển xanh lá kèm con trỏ `|`):
+Ô địa chỉ hỗ trợ di chuyển con trỏ, chọn, sao chép, cắt và dán như ô nhập bình thường. Bấm `Enter` để kết nối.
 
-- Gõ trực tiếp ký tự hợp lệ cho host / IP / port (`0-9`, `a-z`, `A-Z`, `.`, `:`, `-`, `[`, `]`).
-- `Backspace` / `Delete`: xóa ký tự cuối.
-- `Ctrl+V`: dán địa chỉ từ clipboard (tự lọc ký tự không hợp lệ).
-- `Ctrl+U`: xóa nhanh toàn bộ ô nhập.
-- `Enter`: chuyển sang chế độ Wi-Fi LAN và kết nối ngay.
+### Micro
+
+Khuếch đại mặc định `1x`. Cấu hình đã lưu từ bản cũ giữ nguyên mức cũ (ví dụ `1.5x`), muốn đổi thì chọn lại `1x`.
 
 Cấu hình (chế độ kết nối, địa chỉ Wi-Fi, `/dev/video*`, ống kính, chất lượng, chế độ micro, hướng xoay, lật gương camera trước, khóa AE/AF, bật/tắt xem trước) được tự động lưu tại `$XDG_CONFIG_HOME/icam/config.json` (mặc định `~/.config/icam/config.json`).
 
@@ -121,7 +118,7 @@ systemctl --user status icam-server.service
 
 ## 6. Khắc phục sự cố nhanh
 
-- **`icam-gui` báo "Video: Thiếu":** module `v4l2loopback` chưa được nạp (thường gặp sau khi khởi động lại). Làm theo [mục 2](#2-nạp-camera-ảo-v4l2loopback), rồi bấm **Kiểm tra lại** và kết nối lại.
+- **`icam-gui` báo "Chưa có camera ảo":** module `v4l2loopback` chưa được nạp (thường gặp sau khi khởi động lại). Làm theo [mục 2](#2-nạp-camera-ảo-v4l2loopback), rồi bấm **Kiểm tra lại máy tính** và kết nối lại.
 - **`/var/run/usbmuxd` không tồn tại:** chạy `sudo systemctl start usbmuxd`, rút/cắm lại cáp Lightning/USB-C và bấm **Trust** trên iPhone.
 - **Không thấy camera ảo trong trình duyệt/OBS:** thêm `exclusive_caps=1` khi `modprobe v4l2loopback`.
 - **Không thấy micro `Icam_Microphone`:** kiểm tra `pactl info` và `pw-cli info 0`; chắc chắn `pipewire-pulse` đang chạy.

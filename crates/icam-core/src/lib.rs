@@ -1,6 +1,8 @@
 //! Lõi kết nối, quét thiết bị, thống kê luồng và điều phối phiên cho `Icam-server`.
 
 mod discovery;
+mod jitter;
+mod pipeline;
 mod queue;
 mod session;
 mod stats;
@@ -10,10 +12,11 @@ pub use discovery::{
     DeviceTransport, DiscoveredDevice, discover_all, discover_usb, discover_wifi_avahi,
     parse_avahi_browse_output,
 };
+pub use jitter::{AudioChunk, JitterBuffer, JitterStep};
 pub use queue::BoundedMediaQueue;
 pub use session::{
     AudioSink, ConnectTarget, NullAudioSink, NullVideoSink, SessionConfig, SessionController,
-    SessionState, StreamSession, VideoSink,
+    SessionState, StreamSession, USB_AUDIO_BUFFER, VideoSink, WIFI_AUDIO_BUFFER,
 };
 pub use stats::{AudioLevel, SessionSnapshot, StatsTracker, StreamStats, compute_pcm_s16le_level};
 pub use transport::{
