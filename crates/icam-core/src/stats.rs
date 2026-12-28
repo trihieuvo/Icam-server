@@ -17,7 +17,7 @@ pub fn compute_pcm_s16le_level(bytes: &[u8]) -> AudioLevel {
     let mut peak: f32 = 0.0;
     let mut count: usize = 0;
 
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let sample = i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32_768.0;
         let abs = sample.abs().min(1.0);
         if abs > peak {
@@ -52,7 +52,7 @@ pub struct StreamStats {
     pub audio_level: AudioLevel,
 }
 
-/// Trạng thái đầy đủ dùng cho CLI và giao diện GPUI.
+/// Trạng thái đầy đủ dùng cho CLI và giao diện iced.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionSnapshot {
     pub state: SessionState,
@@ -62,6 +62,13 @@ pub struct SessionSnapshot {
     pub remote_status: Option<StatusPayload>,
     pub last_status: Option<ControlMessage>,
     pub last_error: Option<String>,
+    /// Lần thử kết nối hiện tại; về 0 khi đã kết nối được.
+    pub attempt: u32,
+    pub connected_at: Option<Instant>,
+    /// Lần cuối nhận được gói tiếng trong kết nối hiện tại.
+    pub audio_last_at: Option<Instant>,
+    /// Lỗi của thiết bị phát tiếng, xóa khi ghi lại được.
+    pub audio_error: Option<String>,
 }
 
 impl Default for SessionSnapshot {
@@ -74,6 +81,10 @@ impl Default for SessionSnapshot {
             remote_status: None,
             last_status: None,
             last_error: None,
+            attempt: 0,
+            connected_at: None,
+            audio_last_at: None,
+            audio_error: None,
         }
     }
 }

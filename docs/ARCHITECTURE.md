@@ -9,7 +9,7 @@
 |  VideoToolbox H.264 Annex-B       |  ---[ Header 24B + NAL payload ]--->  |  icam-core::StreamSession           |
 |  Audio PCM 48kHz mono S16LE       |  ---[ Header 24B + PCM payload ]--->  |   ├── VideoSink -> ffmpeg -> v4l2   |
 |  Control JSON UTF-8               |  <--[ Header 24B + JSON payload ]-->  |   ├── AudioSink -> pw-cat -> PipeWire|
-|  Heartbeat                        |  <--[ Header 24B, empty payload ]-->  |   └── StatsTracker -> CLI / GPUI    |
+|  Heartbeat                        |  <--[ Header 24B, empty payload ]-->  |   └── StatsTracker -> CLI / iced    |
 +-----------------------------------+                                       +-------------------------------------+
 ```
 
@@ -49,13 +49,22 @@ Nếu không mở được socket `usbmuxd` hoặc người dùng chọn `--ipro
 
 - **Video (`V4l2FfmpegSink`)**: Ghi thẳng luồng H.264/HEVC Annex-B vào stdin của tiến trình con `ffmpeg` (`-fflags nobuffer -flags low_delay -f h264 -i pipe:0`). Hỗ trợ xuất đa đầu ra:
   1. Webcam ảo `v4l2loopback` (`-f v4l2 -pix_fmt yuv420p <device>`).
-  2. Luồng xem trước trực tiếp BGRA cố định kích thước vào `pipe:1` (`-vf scale=W:H:force_original_aspect_ratio=decrease,pad=W:H:(ow-iw)/2:(oh-ih)/2:color=black -r FPS -f rawvideo -pix_fmt bgra pipe:1`), đọc trên luồng riêng `icam-preview-reader` vào `PreviewFrameSlot` (chỉ giữ khung mới nhất để tránh tích tụ RAM). Khi máy chưa nạp `v4l2loopback` nhưng có `ffmpeg`, có thể chạy chế độ chỉ xem trước (`V4l2Config::preview_only`).
+  2. Luồng xem trước trực tiếp RGBA cố định kích thước vào `pipe:1` (`-vf scale=W:H:force_original_aspect_ratio=decrease,pad=W:H:(ow-iw)/2:(oh-ih)/2:color=black -r FPS -f rawvideo -pix_fmt rgba pipe:1`), đọc trên luồng riêng `icam-preview-reader` vào `PreviewFrameSlot` (chỉ giữ khung mới nhất để tránh tích tụ RAM). Khi máy chưa nạp `v4l2loopback` nhưng có `ffmpeg`, có thể chạy chế độ chỉ xem trước (`V4l2Config::preview_only`).
   Cách này tránh xung đột phiên bản `libavcodec.so` giữa Ubuntu CI và CachyOS/Arch.
 - **Audio (`PipeWireMicSink`)**: Tạo cặp `module-null-sink` (`icam_mic_sink`) và `module-remap-source` (`Icam_Microphone`) qua `pactl`, rồi đẩy RAW PCM 48kHz mono S16LE bằng `pw-cat` (fallback `pacat`). Khi dừng, `Drop` tự động đóng stream và gọi `pactl unload-module`.
 
+## Luồng phiên và bộ đệm (`crates/icam-core`)
+
+- Gói `hello` từ iPhone được trả lời bằng `hello` và các cài đặt đã chọn (`SessionConfig::initial_controls`), ở mọi lần kết nối lại.
+- Hình và tiếng chạy trên hai luồng riêng. Hàng đợi hình đầy thì bỏ tới keyframe kế tiếp và xin keyframe mới.
+- Tiếng đi qua `JitterBuffer`: đệm 160 ms với Wi-Fi, 80 ms với USB, phát đều theo nhịp. Đầy thì bỏ gói cũ nhất.
+- iPhone im lặng quá 10 giây thì ngắt và kết nối lại.
+- Lỗi mở micro ảo được ghi vào `SessionSnapshot::audio_error` và tự thử lại mỗi 2 giây.
+
 ## Thiết kế giao diện (`crates/icam-gui`)
 
-- Dựng bằng `gpui 0.3.0` + `gpui_platform 0.3.0` (chạy Wayland/X11 trên Linux) và `image 0.25` (`default-features = false`).
-- Logic trạng thái nằm ở `src/state.rs` (không import `gpui`) để dễ unit test trong CI headless.
-- Xem trước trực tiếp dùng `PreviewFrameSlot` xuất thẳng BGRA -> `gpui::RenderImage` (zero byte-swap), giải phóng texture cũ bằng `window.drop_image(...)` để tránh rò rỉ VRAM, kèm nút bật/tắt tiết kiệm CPU và nút mở cửa sổ `ffplay` riêng.
-- Timer nền 50ms kiểm tra khung preview mới (tối đa ~15fps) và cập nhật số liệu (FPS, bitrate, gói nhận/mất, mức micro RMS/peak) mỗi 250ms đọc từ `Arc<Mutex<SessionSnapshot>>`.
+- Dựng bằng `iced 0.14` (wgpu, dự phòng `tiny-skia`), chạy Wayland/X11. Phông Inter và JetBrains Mono nhúng sẵn (giấy phép OFL).
+- `state.rs` giữ trạng thái, không phụ thuộc `iced` để unit test chạy headless. `view.rs` dựng bố cục, `theme.rs` giữ màu, icon và kiểu.
+- `backend.rs` chạy các việc chặn (mở, đóng phiên, quét thiết bị, kiểm tra máy) trên luồng riêng để giao diện không đơ.
+- Xem trước lấy khung RGBA mới nhất từ `PreviewFrameSlot`, nạp texture trước rồi mới đổi khung để không nháy.
+- Đóng cửa sổ thì dừng phiên và gỡ micro ảo trước khi thoát.

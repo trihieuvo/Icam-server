@@ -1,4 +1,4 @@
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -10,11 +10,19 @@ use icam_protocol::{
     read_frame, write_frame,
 };
 
+use crate::pipeline::{AudioPipeline, VideoPipeline};
 use crate::stats::{SessionSnapshot, StatsTracker};
 use crate::transport::{
     DEFAULT_CONNECT_TIMEOUT, StreamEndpoint, TransportError, USBMUXD_SOCKET_PATH,
     connect_iproxy_fallback, connect_tcp, connect_usbmux,
 };
+
+/// Không nhận được gì trong khoảng này thì coi như mất kết nối (iPhone gửi heartbeat mỗi 2 giây).
+const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Đệm chống rung mặc định qua Wi-Fi.
+pub const WIFI_AUDIO_BUFFER: Duration = Duration::from_millis(160);
+/// Đệm chống rung mặc định qua cáp USB.
+pub const USB_AUDIO_BUFFER: Duration = Duration::from_millis(80);
 
 /// Nơi nhận khung video H.264 / HEVC Annex-B đã giải mã từ header.
 pub trait VideoSink: Send {
@@ -66,6 +74,10 @@ pub struct SessionConfig {
     pub reconnect_delay: Duration,
     pub auto_reconnect: bool,
     pub client_name: String,
+    /// Cài đặt gửi sang iPhone mỗi lần kết nối được thiết lập.
+    pub initial_controls: Vec<ControlMessage>,
+    /// Lượng tiếng gom trước khi phát.
+    pub audio_buffer: Duration,
 }
 
 impl SessionConfig {
@@ -75,6 +87,8 @@ impl SessionConfig {
             reconnect_delay: Duration::from_secs(2),
             auto_reconnect: true,
             client_name: "icam-server-linux".to_string(),
+            initial_controls: Vec::new(),
+            audio_buffer: WIFI_AUDIO_BUFFER,
         }
     }
 
@@ -88,6 +102,8 @@ impl SessionConfig {
             reconnect_delay: Duration::from_secs(2),
             auto_reconnect: true,
             client_name: "icam-server-linux".to_string(),
+            initial_controls: Vec::new(),
+            audio_buffer: USB_AUDIO_BUFFER,
         }
     }
 }
@@ -145,9 +161,17 @@ pub struct SessionController {
     stop: Arc<AtomicBool>,
     snapshot: Arc<Mutex<SessionSnapshot>>,
     control: Arc<ControlSlot>,
+    desired: Arc<Mutex<Vec<ControlMessage>>>,
 }
 
 impl SessionController {
+    /// Thay danh sách cài đặt sẽ gửi ở lần kết nối (lại) tiếp theo.
+    pub fn set_initial_controls(&self, controls: Vec<ControlMessage>) {
+        if let Ok(mut guard) = self.desired.lock() {
+            *guard = controls;
+        }
+    }
+
     pub fn send_control(&self, message: ControlMessage) -> Result<(), String> {
         self.control.send(message)
     }
@@ -175,14 +199,17 @@ pub struct StreamSession;
 impl StreamSession {
     pub fn start(
         config: SessionConfig,
-        mut video_sink: Box<dyn VideoSink>,
-        mut audio_sink: Box<dyn AudioSink>,
+        video_sink: Box<dyn VideoSink>,
+        audio_sink: Box<dyn AudioSink>,
     ) -> (SessionController, JoinHandle<()>) {
         let stop = Arc::new(AtomicBool::new(false));
         let snapshot = Arc::new(Mutex::new(SessionSnapshot::default()));
         let control = Arc::new(ControlSlot::default());
 
+        let desired = Arc::new(Mutex::new(config.initial_controls.clone()));
+
         let controller = SessionController {
+            desired: Arc::clone(&desired),
             stop: Arc::clone(&stop),
             snapshot: Arc::clone(&snapshot),
             control: Arc::clone(&control),
@@ -191,14 +218,10 @@ impl StreamSession {
         let handle = thread::Builder::new()
             .name("icam-session".to_string())
             .spawn(move || {
-                run_session_loop(
-                    config,
-                    stop,
-                    snapshot,
-                    control,
-                    &mut *video_sink,
-                    &mut *audio_sink,
-                );
+                let audio =
+                    AudioPipeline::start(audio_sink, config.audio_buffer, Arc::clone(&snapshot));
+                let mut video = VideoPipeline::start(video_sink);
+                run_session_loop(config, stop, snapshot, control, desired, &mut video, &audio);
             })
             .expect("không thể tạo luồng phiên stream");
 
@@ -211,11 +234,13 @@ fn run_session_loop(
     stop: Arc<AtomicBool>,
     snapshot: Arc<Mutex<SessionSnapshot>>,
     control: Arc<ControlSlot>,
-    video_sink: &mut dyn VideoSink,
-    audio_sink: &mut dyn AudioSink,
+    desired: Arc<Mutex<Vec<ControlMessage>>>,
+    video: &mut VideoPipeline,
+    audio: &AudioPipeline,
 ) {
     let mut tracker = StatsTracker::new();
     let mut first_attempt = true;
+    let mut attempt: u32 = 0;
 
     while !stop.load(Ordering::SeqCst) {
         let state = if first_attempt {
@@ -224,8 +249,10 @@ fn run_session_loop(
             SessionState::Reconnecting
         };
         first_attempt = false;
+        attempt = attempt.saturating_add(1);
         update_snapshot(&snapshot, |snap| {
             snap.state = state;
+            snap.attempt = attempt;
         });
 
         let endpoint = match dial(&config.target) {
@@ -243,10 +270,16 @@ fn run_session_loop(
 
         let ep_label = endpoint.label().to_string();
         tracker.reset_sequence_tracking();
+        attempt = 0;
         update_snapshot(&snapshot, |snap| {
             snap.state = SessionState::Connected;
             snap.endpoint = ep_label.clone();
             snap.last_error = None;
+            snap.attempt = 0;
+            snap.connected_at = Some(Instant::now());
+            snap.audio_last_at = None;
+            snap.remote_hello = None;
+            snap.remote_status = None;
         });
 
         let conn_err = run_single_connection(
@@ -255,9 +288,10 @@ fn run_session_loop(
             &stop,
             &snapshot,
             &control,
+            &desired,
             &mut tracker,
-            video_sink,
-            audio_sink,
+            video,
+            audio,
         );
 
         control.set(None);
@@ -308,9 +342,10 @@ fn run_single_connection(
     stop: &Arc<AtomicBool>,
     snapshot: &Arc<Mutex<SessionSnapshot>>,
     control: &Arc<ControlSlot>,
+    desired: &Mutex<Vec<ControlMessage>>,
     tracker: &mut StatsTracker,
-    video_sink: &mut dyn VideoSink,
-    audio_sink: &mut dyn AudioSink,
+    video: &mut VideoPipeline,
+    audio: &AudioPipeline,
 ) -> Option<String> {
     let writer = match reader.try_clone() {
         Ok(ep) => ep,
@@ -320,7 +355,16 @@ fn run_single_connection(
 
     let (tx, rx) = mpsc::channel::<ControlMessage>();
     let _ = tx.send(ControlMessage::hello(client_name));
-    control.set(Some(tx));
+    {
+        // Giữ khóa tới khi mở kênh lệnh để không lọt thay đổi nào ở giữa.
+        let guard = desired.lock().unwrap_or_else(|p| p.into_inner());
+        for message in guard.iter() {
+            let _ = tx.send(message.clone());
+        }
+        control.set(Some(tx));
+    }
+    // Bỏ lỗi ghi hình còn sót từ kết nối trước.
+    let _ = video.take_error();
 
     let conn_stop = Arc::new(AtomicBool::new(false));
     let writer_stop = Arc::clone(&conn_stop);
@@ -331,16 +375,15 @@ fn run_single_connection(
         .ok();
 
     let mut exit_reason: Option<String> = None;
+    let mut reader = PatientReader {
+        inner: &mut reader,
+        stop,
+        last_data: Instant::now(),
+    };
 
     while !stop.load(Ordering::SeqCst) {
         let frame = match read_frame(&mut reader) {
             Ok(frame) => frame,
-            Err(err)
-                if err.kind() == io::ErrorKind::WouldBlock
-                    || err.kind() == io::ErrorKind::TimedOut =>
-            {
-                continue;
-            }
             Err(err) => {
                 if !stop.load(Ordering::SeqCst) {
                     exit_reason = Some(format!("ngắt luồng đọc: {err}"));
@@ -350,19 +393,19 @@ fn run_single_connection(
         };
 
         tracker.record_packet(&frame.header, &frame.payload);
+        let header = frame.header;
 
-        match frame.header.kind {
+        match header.kind {
             StreamKind::Video => {
-                if let Err(err) = video_sink.write_packet(&frame.header, &frame.payload) {
-                    exit_reason = Some(format!("lỗi video sink: {err}"));
-                    break;
+                if video.push(header, frame.payload) {
+                    let _ = control.send(ControlMessage::RequestKeyframe);
                 }
             }
             StreamKind::Audio => {
-                if let Err(err) = audio_sink.write_pcm(&frame.header, &frame.payload) {
-                    exit_reason = Some(format!("lỗi audio sink: {err}"));
-                    break;
-                }
+                audio.push(header, frame.payload);
+                update_snapshot(snapshot, |snap| {
+                    snap.audio_last_at = Some(Instant::now());
+                });
             }
             StreamKind::Control => {
                 if let Ok(msg) = ControlMessage::from_json_bytes(&frame.payload) {
@@ -388,7 +431,12 @@ fn run_single_connection(
             snap.stats = stats;
         });
 
-        if frame.header.is_eos() {
+        if let Some(err) = video.take_error() {
+            exit_reason = Some(format!("lỗi video sink: {err}"));
+            break;
+        }
+
+        if header.is_eos() {
             exit_reason = Some("iPhone đã gửi tín hiệu kết thúc luồng".to_string());
             break;
         }
@@ -399,6 +447,40 @@ fn run_single_connection(
         let _ = handle.join();
     }
     exit_reason
+}
+
+/// Chờ tiếp khi socket hết giờ giữa chừng, để không mất phần gói đã đọc dở.
+struct PatientReader<'a> {
+    inner: &'a mut StreamEndpoint,
+    stop: &'a AtomicBool,
+    last_data: Instant,
+}
+
+impl Read for PatientReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match self.inner.read(buf) {
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if self.stop.load(Ordering::SeqCst) {
+                        return Err(io::Error::other("đã dừng phiên"));
+                    }
+                    if self.last_data.elapsed() >= IDLE_TIMEOUT {
+                        return Err(io::Error::other("iPhone không gửi dữ liệu trong 10 giây"));
+                    }
+                }
+                Ok(read) => {
+                    self.last_data = Instant::now();
+                    return Ok(read);
+                }
+                other => return other,
+            }
+        }
+    }
 }
 
 fn run_writer(

@@ -2,22 +2,25 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use icam_core::{
-    AudioSink, DeviceTransport, DiscoveredDevice, NullAudioSink, NullVideoSink, SessionConfig,
-    SessionController, SessionSnapshot, SessionState, StreamSession, VideoSink, discover_all,
+    DeviceTransport, DiscoveredDevice, SessionConfig, SessionController, SessionSnapshot,
+    SessionState,
 };
 use icam_linux::{
-    AudioGainControl, EnvironmentReport, LazyPipeWireMicSink, PipeWireMicConfig, PreviewConfig,
-    PreviewFrame, PreviewFrameSlot, V4l2Config, V4l2FfmpegSink, probe_environment,
+    AudioGainControl, EnvironmentReport, PreviewFrame, PreviewFrameSlot, probe_environment,
 };
 use icam_protocol::{
     AudioMode, CameraLens, ControlMessage, DEFAULT_PORT, StreamOrientation, VideoPreset,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::backend::{Backend, ConnectJob, Event};
 use crate::config::{AppConfig, default_config_path, load_from_path, save_to_path};
+
+/// Quá thời gian này không có gói tiếng thì cảnh báo.
+const SILENCE_WARNING: Duration = Duration::from_secs(5);
 
 /// Chế độ kết nối được chọn trên giao diện.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,13 +30,13 @@ pub enum ConnectionMode {
     Wifi,
 }
 
-impl ConnectionMode {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Usb => "USB (usbmuxd)",
-            Self::Wifi => "Wi-Fi LAN",
-        }
-    }
+/// Giai đoạn hiển thị trên giao diện.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Idle,
+    Connecting,
+    Retrying,
+    Live,
 }
 
 /// Kiểm tra một ký tự có hợp lệ trong địa chỉ host / IP / port Wi-Fi hay không.
@@ -49,7 +52,7 @@ pub fn sanitize_wifi_addr(input: &str) -> String {
         .collect()
 }
 
-/// Trạng thái thuần Rust cho giao diện `icam-gui` (tách khỏi `gpui` để unit test headless).
+/// Trạng thái của `icam-gui`, không phụ thuộc thư viện giao diện.
 pub struct GuiState {
     pub mode: ConnectionMode,
     pub wifi_addr: String,
@@ -63,9 +66,10 @@ pub struct GuiState {
     pub mirror_front: bool,
     pub focus_exposure_locked: bool,
     pub preview_enabled: bool,
-    pub preview_frames_received: u64,
     pub dim_screen: bool,
-    pub note: String,
+    /// Thông báo ngắn về việc vừa làm không thành.
+    pub notice: Option<String>,
+    pub scanning: bool,
     pub env_report: EnvironmentReport,
     pub discovered: Vec<DiscoveredDevice>,
     pub snapshot: SessionSnapshot,
@@ -73,19 +77,12 @@ pub struct GuiState {
     audio_gain_control: AudioGainControl,
     audio_active_flag: Arc<AtomicBool>,
     config_path: Option<PathBuf>,
+    backend: Backend,
+    /// `true` từ lúc bấm Kết nối tới lúc bấm Ngắt.
+    wanted: bool,
+    generation: u64,
     controller: Option<SessionController>,
-    worker: Option<JoinHandle<()>>,
     ffplay_child: Option<Child>,
-}
-
-/// Ghi chú trạng thái: nếu chưa nạp `v4l2loopback` thì chỉ cách sửa thay cho `ok_note`.
-fn environment_note(report: &EnvironmentReport, ok_note: &str) -> String {
-    if report.v4l2loopback_loaded {
-        ok_note.to_string()
-    } else {
-        "Video thiếu: chưa nạp v4l2loopback. Chạy 'sudo modprobe v4l2loopback' theo docs/LINUX_SETUP.md mục 2, rồi bấm Kiểm tra lại."
-            .to_string()
-    }
 }
 
 impl GuiState {
@@ -116,8 +113,6 @@ impl GuiState {
             .unwrap_or(saved.wifi_addr);
 
         let audio_gain_percent = saved.audio_gain_percent.clamp(50, 400);
-        let audio_gain_control = AudioGainControl::from_percent(audio_gain_percent);
-        let audio_active_flag = Arc::new(AtomicBool::new(saved.audio_enabled));
 
         Self {
             mode: saved.mode,
@@ -132,18 +127,20 @@ impl GuiState {
             mirror_front: saved.mirror_front,
             focus_exposure_locked: saved.focus_exposure_locked,
             preview_enabled: saved.preview_enabled,
-            preview_frames_received: 0,
             dim_screen: false,
-            note: environment_note(&env_report, "Sẵn sàng kết nối iPhone."),
+            notice: None,
+            scanning: false,
             env_report,
             discovered: Vec::new(),
             snapshot: SessionSnapshot::default(),
             preview_slot: PreviewFrameSlot::new(),
-            audio_gain_control,
-            audio_active_flag,
+            audio_gain_control: AudioGainControl::from_percent(audio_gain_percent),
+            audio_active_flag: Arc::new(AtomicBool::new(saved.audio_enabled)),
             config_path,
+            backend: Backend::new(),
+            wanted: false,
+            generation: 0,
             controller: None,
-            worker: None,
             ffplay_child: None,
         }
     }
@@ -171,16 +168,59 @@ impl GuiState {
         }
     }
 
-    pub fn is_active(&self) -> bool {
-        self.controller.is_some()
-            && !matches!(
-                self.snapshot.state,
-                SessionState::Idle | SessionState::Stopped
-            )
+    pub fn phase(&self) -> Phase {
+        if !self.wanted {
+            return Phase::Idle;
+        }
+        match self.snapshot.state {
+            SessionState::Connected => Phase::Live,
+            SessionState::Reconnecting => Phase::Retrying,
+            _ => Phase::Connecting,
+        }
+    }
+
+    /// Đang chạy mà đã lâu không nhận được gói tiếng nào.
+    pub fn audio_silent(&self, now: Instant) -> bool {
+        if self.phase() != Phase::Live || !self.audio_enabled {
+            return false;
+        }
+        self.snapshot
+            .audio_last_at
+            .or(self.snapshot.connected_at)
+            .is_some_and(|last| now.saturating_duration_since(last) > SILENCE_WARNING)
+    }
+
+    /// Nhận kết quả từ luồng nền và chụp số liệu mới nhất.
+    pub fn poll(&mut self) {
+        while let Some(event) = self.backend.try_event() {
+            match event {
+                Event::Started {
+                    generation,
+                    controller,
+                    notice,
+                } => {
+                    if self.wanted && generation == self.generation {
+                        // Người dùng có thể đã đổi cài đặt trong lúc đang mở phiên.
+                        controller.set_initial_controls(self.desired_controls());
+                        self.controller = Some(controller);
+                        self.notice = notice;
+                    }
+                }
+                Event::Scanned(devices) => self.apply_scan(devices),
+                Event::Probed(report) => self.apply_environment(*report),
+            }
+        }
+        if let Some(controller) = &self.controller {
+            self.snapshot = controller.snapshot();
+        }
     }
 
     pub fn refresh_environment(&mut self) {
-        self.env_report = probe_environment();
+        self.backend.probe();
+    }
+
+    fn apply_environment(&mut self, report: EnvironmentReport) {
+        self.env_report = report;
         let missing_current = !self.env_report.video_devices.is_empty()
             && !self.env_report.video_devices.contains(&self.video_device);
         if let Some(default_dev) = missing_current
@@ -190,22 +230,28 @@ impl GuiState {
             self.video_device = default_dev;
             self.persist_config();
         }
-        self.note = environment_note(&self.env_report, "Đã cập nhật trạng thái môi trường Linux.");
     }
 
     pub fn scan_devices(&mut self) {
-        let devices = discover_all();
+        if !self.scanning {
+            self.scanning = true;
+            self.notice = None;
+            self.backend.scan();
+        }
+    }
+
+    fn apply_scan(&mut self, devices: Vec<DiscoveredDevice>) {
+        self.scanning = false;
         if devices.is_empty() {
-            self.note = "Chưa tìm thấy iPhone trên USB hoặc Wi-Fi (_icam._tcp).".to_string();
-        } else {
-            self.note = format!("Tìm thấy {} thiết bị.", devices.len());
-            if let Some(first_wifi) = devices
-                .iter()
-                .find(|dev| dev.transport == DeviceTransport::Wifi)
-            {
-                self.wifi_addr = format!("{}:{}", first_wifi.address, first_wifi.port);
-                self.persist_config();
-            }
+            self.notice = Some(
+                "Chưa tìm thấy iPhone. Mở app Icam rồi cắm cáp hoặc dùng chung Wi-Fi.".to_string(),
+            );
+        } else if let Some(first_wifi) = devices
+            .iter()
+            .find(|dev| dev.transport == DeviceTransport::Wifi)
+        {
+            self.wifi_addr = format!("{}:{}", first_wifi.address, first_wifi.port);
+            self.persist_config();
         }
         self.discovered = devices;
     }
@@ -215,199 +261,144 @@ impl GuiState {
             return;
         };
         match dev.transport {
-            DeviceTransport::Usb => {
-                self.mode = ConnectionMode::Usb;
-                self.note = format!("Đã chọn USB: {}", dev.name);
-            }
+            DeviceTransport::Usb => self.mode = ConnectionMode::Usb,
             DeviceTransport::Wifi => {
                 self.mode = ConnectionMode::Wifi;
                 self.wifi_addr = format!("{}:{}", dev.address, dev.port);
-                self.note = format!("Đã chọn Wi-Fi: {}", self.wifi_addr);
             }
         }
         self.persist_config();
     }
 
+    /// Đổi cách kết nối; đang kết nối thì nối lại theo cách mới.
     pub fn set_mode(&mut self, mode: ConnectionMode) {
         self.mode = mode;
         self.persist_config();
-        self.note = format!("Chế độ kết nối: {}", mode.label());
+        if self.wanted {
+            self.connect();
+        }
     }
 
-    pub fn append_wifi_text(&mut self, text: &str) -> bool {
-        let clean = sanitize_wifi_addr(text);
-        if clean.is_empty() {
-            return false;
-        }
-        self.wifi_addr.push_str(&clean);
+    pub fn set_wifi_addr(&mut self, text: &str) {
+        self.wifi_addr = sanitize_wifi_addr(text);
         self.persist_config();
-        true
-    }
-
-    pub fn backspace_wifi_addr(&mut self) -> bool {
-        if self.wifi_addr.pop().is_some() {
-            self.persist_config();
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn clear_wifi_addr(&mut self) {
-        if !self.wifi_addr.is_empty() {
-            self.wifi_addr.clear();
-            self.persist_config();
-        }
     }
 
     pub fn set_video_device(&mut self, device: String) {
-        self.video_device = device.clone();
+        self.video_device = device;
         self.persist_config();
-        self.note = format!("Thiết bị video: {device}");
+        if self.wanted {
+            self.connect();
+        }
     }
 
     pub fn toggle_connection(&mut self) {
-        if self.controller.is_some() {
+        if self.wanted {
             self.disconnect();
         } else {
             self.connect();
         }
     }
 
+    /// Cài đặt phải gửi sang iPhone mỗi khi kết nối được.
+    pub fn desired_controls(&self) -> Vec<ControlMessage> {
+        let mut controls = vec![
+            ControlMessage::set_audio(self.audio_enabled, self.audio_mode),
+            ControlMessage::set_video_preset(self.selected_preset),
+            ControlMessage::set_camera_options(
+                Some(self.selected_lens),
+                Some(self.focus_exposure_locked),
+                Some(self.mirror_front),
+                Some(self.orientation),
+            ),
+        ];
+        if self.dim_screen {
+            controls.push(ControlMessage::set_dim_screen(true));
+        }
+        controls
+    }
+
     pub fn connect(&mut self) {
-        self.disconnect();
-        self.preview_slot.clear();
-        self.preview_frames_received = 0;
+        self.stop_session();
+        self.wanted = true;
+        self.generation += 1;
+        self.notice = None;
 
-        let mut video_note: Option<String> = None;
-        let video_sink: Box<dyn VideoSink> = if self.env_report.video_ready() {
-            let cfg = if self.preview_enabled {
-                V4l2Config::new(&self.video_device).with_preview(PreviewConfig::default())
-            } else {
-                V4l2Config::new(&self.video_device)
-            };
-            let slot = self.preview_enabled.then(|| self.preview_slot.clone());
-            match V4l2FfmpegSink::spawn_with_preview(&cfg, slot) {
-                Ok(sink) => Box::new(sink),
-                Err(err) => {
-                    video_note = Some(format!(
-                        "Video sink lỗi ({err}), chạy tạm ở chế độ xem số liệu."
-                    ));
-                    Box::new(NullVideoSink)
-                }
-            }
-        } else if self.env_report.has_ffmpeg() && self.preview_enabled {
-            let cfg = V4l2Config::preview_only(PreviewConfig::default());
-            match V4l2FfmpegSink::spawn_with_preview(&cfg, Some(self.preview_slot.clone())) {
-                Ok(sink) => {
-                    video_note =
-                        Some("Chưa nạp v4l2loopback — đang chạy chế độ chỉ xem trước.".to_string());
-                    Box::new(sink)
-                }
-                Err(err) => {
-                    video_note = Some(format!(
-                        "Không mở được chế độ xem trước ({err}), chạy ở chế độ xem số liệu."
-                    ));
-                    Box::new(NullVideoSink)
-                }
-            }
-        } else {
-            video_note =
-                Some("Chưa nạp v4l2loopback/ffmpeg — chạy ở chế độ xem số liệu.".to_string());
-            Box::new(NullVideoSink)
-        };
-
-        let mut audio_note: Option<String> = None;
-        self.audio_active_flag
-            .store(self.audio_enabled, Ordering::Relaxed);
-        self.audio_gain_control.set_percent(self.audio_gain_percent);
-        let audio_sink: Box<dyn AudioSink> = if self.env_report.audio_ready() {
-            match LazyPipeWireMicSink::new(
-                PipeWireMicConfig::default(),
-                self.audio_gain_control.clone(),
-                Arc::clone(&self.audio_active_flag),
-            ) {
-                Ok(sink) => Box::new(sink),
-                Err(err) => {
-                    audio_note = Some(format!(
-                        "Không tạo được micro ảo ({err}), tiếp tục không âm thanh."
-                    ));
-                    Box::new(NullAudioSink)
-                }
-            }
-        } else {
-            Box::new(NullAudioSink)
-        };
-
-        let config = match self.mode {
+        let mut config = match self.mode {
             ConnectionMode::Usb => SessionConfig::usb(None, DEFAULT_PORT, true),
             ConnectionMode::Wifi => SessionConfig::wifi(self.wifi_addr.clone()),
         };
+        config.initial_controls = self.desired_controls();
 
-        let (controller, worker) = StreamSession::start(config, video_sink, audio_sink);
-        self.snapshot = controller.snapshot();
-        self.controller = Some(controller);
-        self.worker = Some(worker);
-        self.note = match (video_note, audio_note) {
-            (Some(v), Some(a)) => format!("{v} | {a}"),
-            (Some(v), None) => v,
-            (None, Some(a)) => a,
-            (None, None) => format!("Đang mở phiên {}...", self.mode.label()),
-        };
+        self.audio_active_flag
+            .store(self.audio_enabled, Ordering::Relaxed);
+        self.audio_gain_control.set_percent(self.audio_gain_percent);
+        // Mỗi phiên một khe riêng để khung hình cũ không lọt sang.
+        self.preview_slot = PreviewFrameSlot::new();
+
+        self.backend.start(
+            self.generation,
+            ConnectJob {
+                config,
+                video_device: self
+                    .env_report
+                    .video_ready()
+                    .then(|| self.video_device.clone()),
+                preview: self.preview_enabled.then(|| self.preview_slot.clone()),
+                ffmpeg: self.env_report.has_ffmpeg(),
+                audio_ready: self.env_report.audio_ready(),
+                audio_gain: self.audio_gain_control.clone(),
+                audio_active: Arc::clone(&self.audio_active_flag),
+            },
+        );
     }
 
-    pub fn disconnect(&mut self) {
+    /// Bỏ phiên hiện tại mà không chờ luồng nền dọn xong.
+    fn stop_session(&mut self) {
         self.close_external_ffplay();
         if let Some(controller) = self.controller.take() {
             controller.stop();
         }
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
         self.preview_slot.clear();
-        self.snapshot.state = SessionState::Stopped;
-        self.note = "Đã ngắt kết nối.".to_string();
+        self.snapshot = SessionSnapshot::default();
+    }
+
+    pub fn disconnect(&mut self) {
+        self.stop_session();
+        if self.wanted {
+            self.wanted = false;
+            self.backend.stop();
+        }
+        self.notice = None;
+    }
+
+    /// Đóng hẳn trước khi thoát, chờ gỡ xong micro ảo.
+    pub fn shutdown(&mut self) {
+        self.stop_session();
+        self.backend.shutdown();
     }
 
     pub fn toggle_preview(&mut self) {
         self.preview_enabled = !self.preview_enabled;
         self.persist_config();
-        if self.controller.is_some() {
+        if self.wanted {
             self.connect();
-        } else {
-            let label = if self.preview_enabled {
-                "bật"
-            } else {
-                "tắt"
-            };
-            self.note = format!("Xem trước trực tiếp: {label} (sẽ áp dụng khi kết nối)");
         }
     }
 
-    pub fn has_pending_preview(&self) -> bool {
-        self.preview_slot.has_pending()
-    }
-
     pub fn take_pending_preview_frame(&mut self) -> Option<PreviewFrame> {
-        let frame = self.preview_slot.take_latest()?;
-        self.preview_frames_received += 1;
-        Some(frame)
+        self.preview_slot.take_latest()
     }
 
     pub fn is_ffplay_running(&mut self) -> bool {
         let Some(child) = self.ffplay_child.as_mut() else {
             return false;
         };
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                self.ffplay_child = None;
-                false
-            }
-            Ok(None) => true,
-            Err(_) => {
-                self.ffplay_child = None;
-                false
-            }
+        if matches!(child.try_wait(), Ok(None)) {
+            true
+        } else {
+            self.ffplay_child = None;
+            false
         }
     }
 
@@ -423,10 +414,6 @@ impl GuiState {
     pub fn toggle_external_ffplay(&mut self) {
         if self.is_ffplay_running() {
             self.close_external_ffplay();
-            self.note = format!(
-                "Đã đóng ffplay (trả lại {} cho trình duyệt/OBS).",
-                self.video_device
-            );
         } else {
             self.open_external_ffplay();
         }
@@ -435,13 +422,9 @@ impl GuiState {
     pub fn open_external_ffplay(&mut self) {
         self.close_external_ffplay();
         let device = self.video_device.trim().to_string();
-        if device.is_empty() {
-            self.note = "Chưa chọn thiết bị /dev/video* để mở ffplay.".to_string();
-            return;
-        }
-        if !self.env_report.video_ready() {
-            self.note = "Chưa sẵn sàng v4l2loopback/ffmpeg — không thể mở ffplay từ thiết bị ảo."
-                .to_string();
+        if device.is_empty() || !self.env_report.video_ready() {
+            self.notice =
+                Some("Cần có camera ảo (v4l2loopback) mới mở được cửa sổ riêng.".to_string());
             return;
         }
         match Command::new("ffplay")
@@ -464,59 +447,43 @@ impl GuiState {
         {
             Ok(child) => {
                 self.ffplay_child = Some(child);
-                self.note = format!(
-                    "Đã mở ffplay cho {device} (đóng ffplay trước khi bật camera trên trình duyệt/OBS)."
-                );
+                self.notice = Some(format!(
+                    "Đóng cửa sổ riêng trước khi dùng {device} trên trình duyệt hoặc OBS."
+                ));
             }
-            Err(err) => {
-                self.note = format!("Không mở được ffplay: {err}");
-            }
-        }
-    }
-
-    pub fn refresh_snapshot(&mut self) {
-        if let Some(controller) = &self.controller {
-            self.snapshot = controller.snapshot();
+            Err(err) => self.notice = Some(format!("Không mở được ffplay: {err}")),
         }
     }
 
     pub fn set_lens(&mut self, lens: CameraLens) {
         self.selected_lens = lens;
-        self.persist_config();
-        self.send_or_note(
-            ControlMessage::set_lens(lens),
-            format!("Ống kính: {}", lens.label()),
-        );
+        self.apply_setting(ControlMessage::set_lens(lens));
     }
 
     pub fn set_preset(&mut self, preset: VideoPreset) {
         self.selected_preset = preset;
-        self.persist_config();
-        self.send_or_note(
-            ControlMessage::set_video_preset(preset),
-            format!("Chất lượng: {}", preset.label()),
-        );
+        self.apply_setting(ControlMessage::set_video_preset(preset));
     }
 
     pub fn set_audio_mode(&mut self, mode: AudioMode) {
         self.audio_mode = mode;
-        self.persist_config();
-        self.send_or_note(
-            ControlMessage::set_audio(self.audio_enabled, self.audio_mode),
-            format!("Chế độ Micro: {}", mode.label()),
-        );
+        self.apply_setting(ControlMessage::set_audio(self.audio_enabled, mode));
     }
 
     pub fn toggle_audio(&mut self) {
         self.audio_enabled = !self.audio_enabled;
         self.audio_active_flag
             .store(self.audio_enabled, Ordering::Relaxed);
-        self.persist_config();
-        let label = if self.audio_enabled { "bật" } else { "tắt" };
-        self.send_or_note(
-            ControlMessage::set_audio(self.audio_enabled, self.audio_mode),
-            format!("Micro {}: {label}", self.audio_mode.label()),
-        );
+        self.apply_setting(ControlMessage::set_audio(
+            self.audio_enabled,
+            self.audio_mode,
+        ));
+    }
+
+    /// Tắt rồi bật lại micro trên iPhone khi không thấy tiếng.
+    pub fn restart_audio(&mut self) {
+        self.send(ControlMessage::set_audio(false, self.audio_mode));
+        self.send(ControlMessage::set_audio(true, self.audio_mode));
     }
 
     pub fn set_audio_gain_percent(&mut self, percent: u16) {
@@ -524,81 +491,66 @@ impl GuiState {
         self.audio_gain_percent = clamped;
         self.audio_gain_control.set_percent(clamped);
         self.persist_config();
-        self.note = format!(
-            "Khuếch đại Micro: {:.1}x ({clamped}%)",
-            f32::from(clamped) / 100.0
-        );
     }
 
     pub fn set_orientation(&mut self, orientation: StreamOrientation) {
         self.orientation = orientation;
-        self.persist_config();
-        self.send_or_note(
-            ControlMessage::set_camera_options(None, None, None, Some(orientation)),
-            format!("Hướng xoay: {}", orientation.label()),
-        );
+        self.apply_setting(ControlMessage::set_camera_options(
+            None,
+            None,
+            None,
+            Some(orientation),
+        ));
     }
 
     pub fn toggle_mirror_front(&mut self) {
         self.mirror_front = !self.mirror_front;
-        self.persist_config();
-        let label = if self.mirror_front { "bật" } else { "tắt" };
-        self.send_or_note(
-            ControlMessage::set_camera_options(None, None, Some(self.mirror_front), None),
-            format!("Lật gương camera trước: {label}"),
-        );
+        self.apply_setting(ControlMessage::set_camera_options(
+            None,
+            None,
+            Some(self.mirror_front),
+            None,
+        ));
     }
 
     pub fn toggle_focus_exposure_locked(&mut self) {
         self.focus_exposure_locked = !self.focus_exposure_locked;
-        self.persist_config();
-        let label = if self.focus_exposure_locked {
-            "đã khóa"
-        } else {
-            "tự động"
-        };
-        self.send_or_note(
-            ControlMessage::set_camera_options(None, Some(self.focus_exposure_locked), None, None),
-            format!("AE/AF: {label}"),
-        );
+        self.apply_setting(ControlMessage::set_camera_options(
+            None,
+            Some(self.focus_exposure_locked),
+            None,
+            None,
+        ));
     }
 
     pub fn toggle_dim_screen(&mut self) {
         self.dim_screen = !self.dim_screen;
-        let label = if self.dim_screen { "bật" } else { "tắt" };
-        self.send_or_note(
-            ControlMessage::set_dim_screen(self.dim_screen),
-            format!("Dim Screen: {label}"),
-        );
+        self.apply_setting(ControlMessage::set_dim_screen(self.dim_screen));
     }
 
     pub fn request_keyframe(&mut self) {
-        self.send_or_note(
-            ControlMessage::RequestKeyframe,
-            "Đã gửi yêu cầu Keyframe.".to_string(),
-        );
+        self.send(ControlMessage::RequestKeyframe);
     }
 
-    fn send_or_note(&mut self, message: ControlMessage, ok_note: String) {
-        match &self.controller {
-            Some(controller) => match controller.send_control(message) {
-                Ok(()) => self.note = ok_note,
-                Err(err) => self.note = format!("{ok_note} (chờ kết nối: {err})"),
-            },
-            None => self.note = format!("{ok_note} (sẽ áp dụng khi kết nối)"),
+    fn apply_setting(&mut self, message: ControlMessage) {
+        self.persist_config();
+        if let Some(controller) = &self.controller {
+            controller.set_initial_controls(self.desired_controls());
+        }
+        self.send(message);
+    }
+
+    /// Chưa kết nối thì thôi: cài đặt sẽ được gửi lúc kết nối.
+    fn send(&mut self, message: ControlMessage) {
+        if let Some(controller) = &self.controller {
+            let _ = controller.send_control(message);
         }
     }
 }
 
 impl Drop for GuiState {
     fn drop(&mut self) {
-        self.close_external_ffplay();
-        if let Some(controller) = self.controller.take() {
-            controller.stop();
-        }
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        self.shutdown();
     }
 }
 
@@ -613,12 +565,12 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Chuyển mức âm lượng `0.0..=1.0` sang phần trăm làm tròn để vẽ thanh meter.
-pub fn audio_bar_fraction(peak: f32) -> f32 {
-    if peak.is_nan() {
+/// Đổi biên độ đỉnh `0.0..=1.0` sang mức trên thanh đo (thang dB, -48 dB là đáy).
+pub fn audio_meter_level(peak: f32) -> f32 {
+    if peak.is_nan() || peak <= 0.0 {
         0.0
     } else {
-        peak.clamp(0.0, 1.0)
+        ((20.0 * peak.log10() + 48.0) / 48.0).clamp(0.0, 1.0)
     }
 }
 
@@ -654,18 +606,18 @@ mod tests {
     }
 
     #[test]
-    fn formats_bytes_and_audio_fraction() {
+    fn formats_bytes_and_meter_level() {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(2048), "2.0 KB");
         assert_eq!(format_bytes(2 * 1024 * 1024), "2.00 MB");
-        assert_eq!(audio_bar_fraction(-0.2), 0.0);
-        assert_eq!(audio_bar_fraction(0.45), 0.45);
-        assert_eq!(audio_bar_fraction(1.8), 1.0);
-        assert_eq!(audio_bar_fraction(f32::NAN), 0.0);
+        assert_eq!(audio_meter_level(-0.2), 0.0);
+        assert_eq!(audio_meter_level(f32::NAN), 0.0);
+        assert_eq!(audio_meter_level(1.8), 1.0);
+        assert!((audio_meter_level(0.063) - 0.5).abs() < 0.01);
     }
 
     #[test]
-    fn sanitizes_and_edits_wifi_address() {
+    fn sanitizes_wifi_address() {
         assert_eq!(
             sanitize_wifi_addr("  192.168.1.50:54321\n!@# "),
             "192.168.1.50:54321"
@@ -673,14 +625,24 @@ mod tests {
         assert_eq!(sanitize_wifi_addr("[fe80::1]:54321"), "[fe80::1]:54321");
 
         let mut state = GuiState::with_config_path(Some("10.0.0.1".to_string()), None);
-        assert!(!state.append_wifi_text("   \n"));
-        assert!(state.append_wifi_text(":54321$"));
-        assert_eq!(state.wifi_addr, "10.0.0.1:54321");
-        assert!(state.backspace_wifi_addr());
-        assert_eq!(state.wifi_addr, "10.0.0.1:5432");
-        state.clear_wifi_addr();
-        assert_eq!(state.wifi_addr, "");
-        assert!(!state.backspace_wifi_addr());
+        state.set_wifi_addr("10.0.0.2:54321$ ");
+        assert_eq!(state.wifi_addr, "10.0.0.2:54321");
+    }
+
+    #[test]
+    fn settings_chosen_before_connecting_are_queued_for_the_iphone() {
+        let mut state = GuiState::with_config_path(None, None);
+        state.set_lens(CameraLens::UltraWide);
+        state.set_audio_mode(AudioMode::VoiceChat);
+        state.toggle_audio();
+        let controls = state.desired_controls();
+        assert!(controls.contains(&ControlMessage::set_audio(false, AudioMode::VoiceChat)));
+        assert!(controls.contains(&ControlMessage::set_camera_options(
+            Some(CameraLens::UltraWide),
+            Some(false),
+            Some(false),
+            Some(StreamOrientation::LandscapeRight),
+        )));
     }
 
     #[test]
@@ -690,7 +652,7 @@ mod tests {
         let mut state =
             GuiState::with_config_path(Some("10.0.0.5:54321".to_string()), Some(cfg_path.clone()));
         assert_eq!(state.wifi_addr, "10.0.0.5:54321");
-        assert!(!state.is_active());
+        assert_eq!(state.phase(), Phase::Idle);
 
         state.set_mode(ConnectionMode::Wifi);
         state.set_video_device("/dev/video7".to_string());
@@ -718,7 +680,6 @@ mod tests {
         assert!(state.focus_exposure_locked);
         assert!(!state.preview_enabled);
         assert!(state.dim_screen);
-        assert!(state.note.contains("Keyframe"));
 
         let reloaded = load_from_path(&cfg_path).expect("phải đọc lại config đã tự lưu");
         assert_eq!(reloaded, state.to_config());
@@ -728,56 +689,31 @@ mod tests {
     }
 
     #[test]
-    fn tracks_pending_preview_frames_and_clears_on_disconnect() {
+    fn disconnect_drops_pending_preview_frames() {
         let mut state = GuiState::with_config_path(None, None);
-        assert!(!state.has_pending_preview());
         assert_eq!(state.take_pending_preview_frame(), None);
-        assert_eq!(state.preview_frames_received, 0);
-
         state.preview_slot.update(PreviewFrame {
             width: 2,
             height: 1,
-            bgra: vec![42; 8],
-            sequence: 7,
-        });
-        assert!(state.has_pending_preview());
-
-        let frame = state
-            .take_pending_preview_frame()
-            .expect("phải lấy được khung preview");
-        assert_eq!(frame.sequence, 7);
-        assert_eq!(state.preview_frames_received, 1);
-        assert!(!state.has_pending_preview());
-
-        state.preview_slot.update(PreviewFrame {
-            width: 2,
-            height: 1,
-            bgra: vec![9; 8],
+            rgba: vec![9; 8],
             sequence: 8,
         });
         state.disconnect();
-        assert!(!state.has_pending_preview());
         assert_eq!(state.take_pending_preview_frame(), None);
-        assert_eq!(state.preview_frames_received, 1);
     }
 
     #[test]
-    fn toggle_preview_updates_note_and_persists_when_idle() {
+    fn toggle_preview_persists_when_idle() {
         let cfg_path = temp_config_file("preview-config.json");
         let cfg_dir = cfg_path.parent().expect("parent").to_path_buf();
         let mut state = GuiState::with_config_path(None, Some(cfg_path.clone()));
         assert!(state.preview_enabled);
 
         state.toggle_preview();
-        assert!(!state.preview_enabled);
-        assert!(state.note.contains("tắt"));
-
         let reloaded = load_from_path(&cfg_path).expect("phải đọc lại config sau khi tắt preview");
         assert!(!reloaded.preview_enabled);
-
         state.toggle_preview();
         assert!(state.preview_enabled);
-        assert!(state.note.contains("bật"));
 
         let _ = fs::remove_dir_all(&cfg_dir);
     }

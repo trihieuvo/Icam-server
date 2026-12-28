@@ -23,7 +23,7 @@ impl VideoInputCodec {
     }
 }
 
-/// Cấu hình khung hình xem trước trực tiếp (xuất BGRA qua `pipe:1`).
+/// Cấu hình khung hình xem trước trực tiếp (xuất RGBA qua `pipe:1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PreviewConfig {
     pub width: u32,
@@ -42,7 +42,7 @@ impl Default for PreviewConfig {
 }
 
 impl PreviewConfig {
-    /// Kích thước byte của một khung BGRA (trả về `0` nếu tràn số).
+    /// Kích thước byte của một khung RGBA (trả về `0` nếu tràn số).
     pub fn frame_byte_len(&self) -> usize {
         (self.width as usize)
             .checked_mul(self.height as usize)
@@ -51,12 +51,12 @@ impl PreviewConfig {
     }
 }
 
-/// Một khung hình xem trước định dạng BGRA khớp trực tiếp với `gpui::RenderImage`.
+/// Một khung hình xem trước định dạng RGBA khớp trực tiếp với ảnh của giao diện.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviewFrame {
     pub width: u32,
     pub height: u32,
-    pub bgra: Vec<u8>,
+    pub rgba: Vec<u8>,
     pub sequence: u64,
 }
 
@@ -106,7 +106,7 @@ impl PreviewFrameSlot {
     }
 }
 
-/// Đọc liên tục các khung BGRA cố định kích thước từ `reader` vào `slot` cho tới EOF.
+/// Đọc liên tục các khung RGBA cố định kích thước từ `reader` vào `slot` cho tới EOF.
 ///
 /// Trả về tổng số khung hình hoàn chỉnh đã đọc được.
 pub fn read_preview_stream<R: Read>(
@@ -129,7 +129,7 @@ pub fn read_preview_stream<R: Read>(
         slot.update(PreviewFrame {
             width: preview.width,
             height: preview.height,
-            bgra: buf,
+            rgba: buf,
             sequence,
         });
     }
@@ -174,7 +174,7 @@ impl V4l2Config {
     }
 }
 
-/// Tạo danh sách tham số dòng lệnh cho `ffmpeg` hỗ trợ V4L2, xem trước BGRA hoặc cả hai.
+/// Tạo danh sách tham số dòng lệnh cho `ffmpeg` hỗ trợ V4L2, xem trước RGBA hoặc cả hai.
 pub fn build_ffmpeg_args(config: &V4l2Config) -> Vec<String> {
     let mut args = vec![
         "-hide_banner".to_string(),
@@ -219,7 +219,7 @@ pub fn build_ffmpeg_args(config: &V4l2Config) -> Vec<String> {
             "-f".to_string(),
             "rawvideo".to_string(),
             "-pix_fmt".to_string(),
-            "bgra".to_string(),
+            "rgba".to_string(),
             "pipe:1".to_string(),
         ]);
     }
@@ -227,7 +227,7 @@ pub fn build_ffmpeg_args(config: &V4l2Config) -> Vec<String> {
     args
 }
 
-/// Sink ghi thẳng luồng H.264/HEVC Annex-B vào stdin của `ffmpeg` -> `/dev/videoX` và/hoặc preview BGRA.
+/// Sink ghi thẳng luồng H.264/HEVC Annex-B vào stdin của `ffmpeg` -> `/dev/videoX` và/hoặc preview RGBA.
 pub struct V4l2FfmpegSink {
     config: V4l2Config,
     child: Child,
@@ -508,7 +508,7 @@ mod tests {
                 "-f",
                 "rawvideo",
                 "-pix_fmt",
-                "bgra",
+                "rgba",
                 "pipe:1",
             ]
         );
@@ -549,7 +549,7 @@ mod tests {
                 "-f",
                 "rawvideo",
                 "-pix_fmt",
-                "bgra",
+                "rgba",
                 "pipe:1",
             ]
         );
@@ -575,7 +575,7 @@ mod tests {
         slot.update(PreviewFrame {
             width: 2,
             height: 1,
-            bgra: vec![1; 8],
+            rgba: vec![1; 8],
             sequence: 1,
         });
         assert!(slot.has_pending());
@@ -583,18 +583,18 @@ mod tests {
         slot.update(PreviewFrame {
             width: 2,
             height: 1,
-            bgra: vec![2; 8],
+            rgba: vec![2; 8],
             sequence: 2,
         });
         let latest = slot.take_latest().expect("phải lấy được khung mới nhất");
         assert_eq!(latest.sequence, 2);
-        assert_eq!(latest.bgra, vec![2; 8]);
+        assert_eq!(latest.rgba, vec![2; 8]);
         assert!(!slot.has_pending());
 
         slot.update(PreviewFrame {
             width: 2,
             height: 1,
-            bgra: vec![3; 8],
+            rgba: vec![3; 8],
             sequence: 3,
         });
         slot.clear();
@@ -622,7 +622,7 @@ mod tests {
         assert_eq!(latest.width, 2);
         assert_eq!(latest.height, 1);
         assert_eq!(latest.sequence, 2);
-        assert_eq!(latest.bgra, vec![20u8; 8]);
+        assert_eq!(latest.rgba, vec![20u8; 8]);
     }
 
     #[test]
