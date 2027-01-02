@@ -74,6 +74,8 @@ pub struct GuiState {
     pub discovered: Vec<DiscoveredDevice>,
     pub snapshot: SessionSnapshot,
     preview_slot: PreviewFrameSlot,
+    /// Đã đưa một khung lên giao diện mà cửa sổ chưa vẽ.
+    preview_awaiting_draw: bool,
     audio_gain_control: AudioGainControl,
     audio_active_flag: Arc<AtomicBool>,
     config_path: Option<PathBuf>,
@@ -134,6 +136,7 @@ impl GuiState {
             discovered: Vec::new(),
             snapshot: SessionSnapshot::default(),
             preview_slot: PreviewFrameSlot::new(),
+            preview_awaiting_draw: false,
             audio_gain_control: AudioGainControl::from_percent(audio_gain_percent),
             audio_active_flag: Arc::new(AtomicBool::new(saved.audio_enabled)),
             config_path,
@@ -386,8 +389,24 @@ impl GuiState {
         }
     }
 
+    /// Lấy khung mới nhất để hiện. Mỗi lần chỉ một khung cho tới khi cửa sổ vẽ xong,
+    /// nên cửa sổ bị che hoặc thu nhỏ thì không nạp thêm khung nào.
     pub fn take_pending_preview_frame(&mut self) -> Option<PreviewFrame> {
-        self.preview_slot.take_latest()
+        if self.preview_awaiting_draw {
+            return None;
+        }
+        let frame = self.preview_slot.take_latest()?;
+        self.preview_awaiting_draw = true;
+        Some(frame)
+    }
+
+    pub fn awaiting_preview_draw(&self) -> bool {
+        self.preview_awaiting_draw
+    }
+
+    /// Cửa sổ vừa được vẽ.
+    pub fn preview_drawn(&mut self) {
+        self.preview_awaiting_draw = false;
     }
 
     pub fn is_ffplay_running(&mut self) -> bool {
@@ -700,6 +719,58 @@ mod tests {
         });
         state.disconnect();
         assert_eq!(state.take_pending_preview_frame(), None);
+    }
+
+    fn frame(sequence: u64) -> PreviewFrame {
+        PreviewFrame {
+            width: 2,
+            height: 1,
+            rgba: vec![0; 8],
+            sequence,
+        }
+    }
+
+    #[test]
+    fn hidden_window_takes_only_one_preview_frame() {
+        let mut state = GuiState::with_config_path(None, None);
+        state.preview_slot.update(frame(1));
+        assert!(state.take_pending_preview_frame().is_some());
+        assert!(state.awaiting_preview_draw());
+
+        // Cửa sổ không được vẽ: khung mới chỉ ghi đè trong khe, không lấy ra.
+        for sequence in 2..=500 {
+            state.preview_slot.update(frame(sequence));
+            assert_eq!(state.take_pending_preview_frame(), None);
+        }
+
+        state.preview_drawn();
+        assert_eq!(
+            state.take_pending_preview_frame().map(|f| f.sequence),
+            Some(500)
+        );
+    }
+
+    #[test]
+    fn preview_keeps_pace_while_window_is_drawn() {
+        let mut state = GuiState::with_config_path(None, None);
+        // Nhịp rỗng không được giữ chỗ.
+        assert_eq!(state.take_pending_preview_frame(), None);
+        assert!(!state.awaiting_preview_draw());
+
+        for sequence in 1..=10 {
+            state.preview_slot.update(frame(sequence));
+            assert_eq!(
+                state.take_pending_preview_frame().map(|f| f.sequence),
+                Some(sequence)
+            );
+            state.preview_drawn();
+        }
+    }
+
+    #[test]
+    fn preview_frame_is_small_enough_to_upload_while_drawing() {
+        // iced nạp ngay trong lúc vẽ nếu ảnh dưới 2 MiB; lớn hơn sẽ nạp nền và nháy.
+        assert!(icam_linux::PreviewConfig::default().frame_byte_len() < 2 * 1024 * 1024);
     }
 
     #[test]
