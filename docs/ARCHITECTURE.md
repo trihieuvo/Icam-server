@@ -66,5 +66,10 @@ Nếu không mở được socket `usbmuxd` hoặc người dùng chọn `--ipro
 - Dựng bằng `iced 0.14` (wgpu, dự phòng `tiny-skia`), chạy Wayland/X11. Phông Inter và JetBrains Mono nhúng sẵn (giấy phép OFL).
 - `state.rs` giữ trạng thái, không phụ thuộc `iced` để unit test chạy headless. `view.rs` dựng bố cục, `theme.rs` giữ màu, icon và kiểu.
 - `backend.rs` chạy các việc chặn (mở, đóng phiên, quét thiết bị, kiểm tra máy) trên luồng riêng để giao diện không đơ.
-- Xem trước lấy khung RGBA mới nhất từ `PreviewFrameSlot`, nạp texture trước rồi mới đổi khung để không nháy.
+- Xem trước lấy khung RGBA mới nhất từ `PreviewFrameSlot`, và chỉ lấy khung tiếp theo sau khi cửa sổ đã vẽ (`window::frames`). Không dùng `image::allocate`: iced 0.14 chỉ dọn cache ảnh lúc vẽ, nạp GPU khi cửa sổ bị che hoặc thu nhỏ sẽ làm đầy bộ nhớ đồ họa (khoảng 30 MiB/giây). Khung 640x360 dưới 2 MiB nên iced nạp ngay trong lúc vẽ, không nháy.
 - Đóng cửa sổ thì dừng phiên và gỡ micro ảo trước khi thoát.
+
+## Thử không cần iPhone
+
+- `python3 tools/fake_iphone.py` phát H.264 và PCM theo giao thức v1 ở `127.0.0.1:54399` (cần `ffmpeg` có `libx264`). Trong `icam-gui` chọn Wi-Fi, nhập địa chỉ đó rồi bấm Kết nối.
+- `python3 tools/gpu_mem.py <pid> --seconds 300` in bộ nhớ GPU (DRM `fdinfo`) và RSS theo thời gian. Đo cả lúc cửa sổ đang hiện và lúc bị che hoặc thu nhỏ.

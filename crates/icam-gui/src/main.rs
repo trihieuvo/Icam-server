@@ -15,16 +15,15 @@ use crate::state::{ConnectionMode, GuiState, Phase};
 
 struct App {
     state: GuiState,
-    /// Khung xem trước đã nạp xong vào GPU; giữ tới khi khung sau sẵn sàng để không nháy.
-    preview: Option<image::Allocation>,
-    uploading: bool,
+    /// Khung xem trước đang hiện. Ảnh chỉ được nạp lên GPU lúc cửa sổ được vẽ.
+    preview: Option<image::Handle>,
     advanced_open: bool,
 }
 
 #[derive(Debug, Clone)]
 pub enum Message {
     Tick,
-    FrameReady(Result<image::Allocation, image::Error>),
+    PreviewDrawn,
     CloseRequested(window::Id),
     ToggleConnection,
     Mode(ConnectionMode),
@@ -55,7 +54,6 @@ impl App {
         Self {
             state: GuiState::new(initial_wifi_addr),
             preview: None,
-            uploading: false,
             advanced_open: false,
         }
     }
@@ -63,13 +61,8 @@ impl App {
     fn update(&mut self, message: Message) -> Task<Message> {
         let state = &mut self.state;
         match message {
-            Message::Tick => return self.tick(),
-            Message::FrameReady(result) => {
-                self.uploading = false;
-                if self.state.phase() != Phase::Idle {
-                    self.preview = result.ok().or(self.preview.take());
-                }
-            }
+            Message::Tick => self.tick(),
+            Message::PreviewDrawn => state.preview_drawn(),
             Message::CloseRequested(id) => {
                 state.shutdown();
                 return window::close(id);
@@ -106,26 +99,26 @@ impl App {
         Task::none()
     }
 
-    fn tick(&mut self) -> Task<Message> {
+    fn tick(&mut self) {
         self.state.poll();
         if self.state.phase() != Phase::Live {
             self.preview = None;
         }
-        if self.uploading {
-            return Task::none();
+        // Không dùng `image::allocate`: nó nạp GPU ngay cả khi cửa sổ không được vẽ,
+        // mà iced chỉ dọn cache ảnh lúc vẽ, nên cửa sổ bị ẩn sẽ làm đầy bộ nhớ đồ họa.
+        if let Some(frame) = self.state.take_pending_preview_frame() {
+            self.preview = Some(image::Handle::from_rgba(
+                frame.width,
+                frame.height,
+                frame.rgba,
+            ));
         }
-        let Some(frame) = self.state.take_pending_preview_frame() else {
-            return Task::none();
-        };
-        self.uploading = true;
-        let handle = image::Handle::from_rgba(frame.width, frame.height, frame.rgba);
-        image::allocate(handle).map(Message::FrameReady)
     }
 
     fn view(&self) -> iced::Element<'_, Message> {
         view::view(
             &self.state,
-            self.preview.as_ref().map(|a| a.handle().clone()),
+            self.preview.clone(),
             self.advanced_open,
             Instant::now(),
         )
@@ -138,9 +131,16 @@ impl App {
         } else {
             Duration::from_millis(33)
         };
+        // Chỉ nghe sự kiện vẽ khi đang chờ, nghe liên tục thì iced vẽ lại không ngừng.
+        let drawn = if self.state.awaiting_preview_draw() {
+            window::frames().map(|_| Message::PreviewDrawn)
+        } else {
+            Subscription::none()
+        };
         Subscription::batch([
             time::every(interval).map(|_| Message::Tick),
             window::close_requests().map(Message::CloseRequested),
+            drawn,
         ])
     }
 }
